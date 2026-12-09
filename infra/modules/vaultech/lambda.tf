@@ -14,6 +14,7 @@ resource "aws_lambda_function" "api" {
   environment {
     variables = {
       FILES_BUCKET = aws_s3_bucket.files.bucket
+      MONGODB_URI  = var.mongodb_uri
       PYTHONPATH   = "/var/task/src"
     }
   }

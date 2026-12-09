@@ -19,3 +19,9 @@ variable "upload_allowed_origins" {
   type        = list(string)
   default     = ["http://localhost:3000"]
 }
+
+variable "mongodb_uri" {
+  description = "MongoDB connection string for the API and worker Lambdas."
+  type        = string
+  sensitive   = true
+}

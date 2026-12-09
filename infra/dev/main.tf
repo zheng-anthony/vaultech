@@ -25,4 +25,5 @@ module "vaultech" {
   files_bucket_name      = "vaultech-files"
   lambda_zip_path        = abspath("${path.module}/../../services/api/function.zip")
   upload_allowed_origins = var.upload_allowed_origins
+  mongodb_uri            = var.mongodb_uri
 }
