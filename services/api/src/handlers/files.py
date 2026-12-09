@@ -1,6 +1,7 @@
-import hashlib
 import json
 import os
+import re
+from datetime import datetime, timezone
 from functools import lru_cache
 from uuid import uuid4
 
@@ -10,12 +11,17 @@ from aws_lambda_powertools.event_handler.router import APIGatewayRouter
 from botocore.config import Config
 from botocore.exceptions import BotoCoreError, ClientError
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
+from pymongo.errors import PyMongoError
+
+from db import get_files_collection
 
 router = APIGatewayRouter()
 
 MAX_UPLOAD_BYTES = 10 * 1024 * 1024
 UPLOAD_EXPIRY_SECONDS = 300
 DOCUMENT_TYPES = {".pdf": "application/pdf", ".txt": "text/plain"}
+# The subject becomes an S3 key segment, so it must not contain "/" or other odd characters.
+SAFE_SUBJECT = re.compile(r"[A-Za-z0-9_-]{1,128}")
 
 
 class UploadRequest(BaseModel):
@@ -56,7 +62,7 @@ def file_subject():
     # Trust only gateway-verified claims, never an identity supplied in JSON/headers.
     authorizer = router.current_event.raw_event.get("requestContext", {}).get("authorizer") or {}
     subject = (authorizer.get("claims") or {}).get("sub") or authorizer.get("principalId")
-    if isinstance(subject, str) and subject:
+    if isinstance(subject, str) and SAFE_SUBJECT.fullmatch(subject):
         return subject
     if os.getenv("AWS_SAM_LOCAL") == "true" and os.getenv("ALLOW_LOCAL_UPLOADS") == "true":
         return "local-development"
@@ -64,9 +70,9 @@ def file_subject():
 
 
 def files_prefix(subject: str):
-    # Keep listing and signing scoped to the same verified identity.
-    owner = hashlib.sha256(subject.encode()).hexdigest()
-    return f"uploads/{owner}/"
+    # Keep listing and signing scoped to the same verified identity. The raw subject
+    # matches the userId stored in MongoDB.
+    return f"uploads/{subject}/"
 
 
 @router.get("/")
@@ -144,6 +150,21 @@ def presign_upload():
             HttpMethod="PUT",
         )
     except (BotoCoreError, ClientError):
+        return error_response(503, "Unable to prepare an upload. Please try again.")
+
+    # Record the upload as pending only after signing succeeded, and return the URL
+    # only if this insert succeeds, so a usable URL never exists without a record.
+    try:
+        get_files_collection().insert_one({
+            "userId": subject,
+            "filename": request.filename,
+            "key": key,
+            "contentType": request.contentType,
+            "sizeBytes": request.sizeBytes,
+            "status": "pending",
+            "createdAt": datetime.now(timezone.utc),
+        })
+    except PyMongoError:
         return error_response(503, "Unable to prepare an upload. Please try again.")
 
     return Response(

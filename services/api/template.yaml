@@ -10,11 +10,15 @@ Resources:
       CodeUri: .
       Handler: src.main.handler
       Runtime: python3.12
+      # Match infra/modules/vaultech/lambda.tf. SAM's defaults (3 s, 128 MB) are too
+      # tight for a cold start that also opens a MongoDB connection.
+      MemorySize: 256
+      Timeout: 10
       Environment:
         Variables:
           PYTHONPATH: /var/task/src
           FILES_BUCKET: ""
-          DATABASE_URL: ""
+          MONGODB_URI: ""
           ALLOW_LOCAL_UPLOADS: "false"
       Events:
         ApiEvent:

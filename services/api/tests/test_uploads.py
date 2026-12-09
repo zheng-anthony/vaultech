@@ -10,6 +10,7 @@ from urllib.parse import parse_qs, urlparse
 import boto3
 from botocore.config import Config
 from botocore.exceptions import ClientError, NoCredentialsError
+from pymongo.errors import PyMongoError
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 from main import handler
@@ -25,6 +26,10 @@ class UploadTests(unittest.TestCase):
         self.client_patch = patch("handlers.files.get_s3_client", return_value=self.client)
         self.client_patch.start()
         self.addCleanup(self.client_patch.stop)
+        self.files = Mock()
+        self.files_patch = patch("handlers.files.get_files_collection", return_value=self.files)
+        self.files_patch.start()
+        self.addCleanup(self.files_patch.stop)
 
     def request(self, body=None, authorizer=None):
         event = {
@@ -42,6 +47,7 @@ class UploadTests(unittest.TestCase):
     def test_anonymous_request_does_not_sign(self):
         self.assertEqual(self.request()["statusCode"], 401)
         self.client.generate_presigned_url.assert_not_called()
+        self.files.insert_one.assert_not_called()
 
     def test_local_upload_requires_both_explicit_flag_and_sam(self):
         os.environ["ALLOW_LOCAL_UPLOADS"] = "true"
@@ -58,7 +64,7 @@ class UploadTests(unittest.TestCase):
         first_data = json.loads(first["body"])
         self.assertNotEqual(first_data["key"], json.loads(second["body"])["key"])
         self.assertTrue(first_data["key"].startswith("uploads/"))
-        self.assertNotIn("alice", first_data["key"])
+        self.assertTrue(first_data["key"].startswith("uploads/alice/"))
         args, kwargs = self.client.generate_presigned_url.call_args
         self.assertEqual(args, ("put_object",))
         self.assertEqual(kwargs["Params"]["Bucket"], "test-bucket")
@@ -85,6 +91,32 @@ class UploadTests(unittest.TestCase):
             with self.subTest(body=body):
                 self.assertEqual(self.request(body, {"principalId": "alice"})["statusCode"], 400)
         self.client.generate_presigned_url.assert_not_called()
+        self.files.insert_one.assert_not_called()
+
+    def test_presign_records_a_pending_document_for_the_verified_user(self):
+        response = self.request(authorizer={"claims": {"sub": "alice"}})
+        key = json.loads(response["body"])["key"]
+        document = self.files.insert_one.call_args.args[0]
+        self.assertEqual(document["userId"], "alice")
+        self.assertEqual(document["key"], key)
+        self.assertEqual(document["filename"], "report.pdf")
+        self.assertEqual(document["contentType"], "application/pdf")
+        self.assertEqual(document["sizeBytes"], 2048)
+        self.assertEqual(document["status"], "pending")
+        self.assertIsInstance(document["createdAt"], datetime)
+
+    def test_subject_with_path_characters_is_rejected(self):
+        for subject in ["alice/bob", "../bob", "", "a" * 129]:
+            with self.subTest(subject=subject):
+                self.assertEqual(self.request(authorizer={"principalId": subject})["statusCode"], 401)
+        self.client.generate_presigned_url.assert_not_called()
+        self.files.insert_one.assert_not_called()
+
+    def test_database_failure_returns_error_and_no_upload_url(self):
+        self.files.insert_one.side_effect = PyMongoError("down")
+        response = self.request(authorizer={"principalId": "alice"})
+        self.assertEqual(response["statusCode"], 503)
+        self.assertNotIn("uploadUrl", response["body"])
 
     def test_missing_bucket_and_credentials_have_controlled_errors(self):
         os.environ.pop("FILES_BUCKET")

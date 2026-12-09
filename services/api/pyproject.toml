@@ -9,4 +9,5 @@ dependencies = [
     "boto3>=1.43.14",
     "psycopg[binary]>=3.3.4",
     "pydantic>=2.13.4",
+    "pymongo>=4.20.2",
 ]
