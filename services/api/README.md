@@ -1,94 +1,66 @@
-# Local API development
+# Vaultech API
 
-SAM runs the Python Lambda locally in Docker. AWS calls from that code use the
-AWS profile and bucket configuration you supply. SAM does not create the bucket.
+A FastAPI server for document uploads. Files go straight from the browser to S3 with
+presigned URLs. Each upload has a record in MongoDB (`vaultech.files`).
 
-From this directory, with Docker running:
+## Run locally
+
+From this directory:
 
 ```bash
-cp env.dev.json.example env.dev.json
-sam build --use-container
-sam local start-api --port 3001 --profile dev --env-vars env.dev.json
+cp .env.example .env      # then fill in FILES_BUCKET and MONGODB_URI
+uv sync
+uv run uvicorn main:app --app-dir src --reload --port 3001
 ```
 
-`dev` must be an AWS profile you have configured; substitute its actual name.
-The dev example points to the existing `vaultech-files` bucket. `DATABASE_URL`
-is blank because the current files endpoint does not use a database.
+- `--reload` restarts the server when code changes. There is no build step.
+- Interactive API docs: http://127.0.0.1:3001/docs
+- The frontend (`apps/web`) proxies `/files/*` to `http://127.0.0.1:3001` by default.
+  You can change this with `API_BASE_URL`.
 
-In another terminal:
+S3 calls use your normal AWS credentials (for example the `default` profile). That
+user needs `s3:PutObject`, `s3:GetObject` (used by confirm's size check) and
+`s3:ListBucket` on the bucket's `uploads/` prefix. The bucket's CORS rules must allow
+`PUT` from the frontend origin.
 
-```bash
-curl http://127.0.0.1:3001/files/
-```
+## Configuration (`.env`, git-ignored)
 
-This lists documents uploaded under the current identity's S3 prefix. Rebuild and
-restart SAM after code changes.
+| Variable | Purpose |
+|---|---|
+| `FILES_BUCKET` | S3 bucket for uploads |
+| `MONGODB_URI` | MongoDB connection string |
+| `MONGODB_DB` | Database name (default `vaultech`) |
+| `DEV_USER_ID` | Fixed user for local development. Without it every request gets 401. |
 
-## Environment files
+## Identity
 
-`env.dev.json` and `env.prod.json` are local SAM configuration files, ignored by Git.
-Their `.example` templates are tracked. SAM selects the file explicitly through
-`--env-vars`; there is no automatic dev/prod switch. Neither file contains AWS credentials.
+There is no login yet. `current_user()` in `src/handlers/files.py` returns
+`DEV_USER_ID`, and a real auth provider will replace only that function. Clients can
+never choose a user ID, and every key and query is scoped to the current user.
 
-To run local code against production resources, copy `env.prod.json.example` to
-`env.prod.json`, replace its bucket placeholder with
-`terraform -chdir=../../infra/prod output -raw files_bucket_name`, and run:
+## Upload flow
 
-```bash
-sam local start-api --port 3001 --profile prod --env-vars env.prod.json
-```
+1. `POST /files/presign` with `{ "filename": "report.pdf", "contentType": "application/pdf", "sizeBytes": 2048 }`.
+   Only PDF and TXT files from 1 byte to 10 MiB are accepted. The API inserts a
+   `pending` record and returns `uploadUrl`, `key`, `expiresIn` (300 s) and
+   `requiredHeaders`. The URL is returned only if the record was saved.
+2. The browser sends the file in a `PUT` to `uploadUrl`, with the returned headers.
+   Content-Length and Content-Type are signed.
+3. `POST /files/confirm` with `{ "key": "..." }`. The API checks that the object
+   exists and has the declared size, then marks the record `uploaded`. Confirming
+   twice is harmless. An unknown key or another user's key gets 404, and an
+   unfinished or mismatched upload gets 409.
 
-This still executes code on your laptop, but storage operations affect real production
-data. To use the deployed production Lambda, call its API URL instead.
+`GET /files/` lists up to 100 objects under the user's prefix, with
+`?continuationToken=` for the next page.
 
-Names such as `.env.dev` and `.env.prod` are also possible when a tool or application
-is explicitly configured to load them. This API currently has no dotenv loader;
-the existing `services/.env` is not automatically read by the Python code.
-The JSON examples make the SAM selection explicit.
+Errors always have the shape `{ "message": "..." }`. Presigned URLs work until they
+expire, so treat them as temporary credentials and don't log them.
 
-For the Next.js frontend, conventional filenames are `.env.development.local` for
-`pnpm dev` and `.env.production.local` for production builds/runs. Those select
-Next.js configuration, not AWS accounts. An API URL setting only affects requests
-through the frontend's `API_BASE_URL` rewrites.
+## Tests
 
-## Document uploads
-
-`POST /files/presign` accepts `{ "filename": "report.pdf", "contentType": "application/pdf", "sizeBytes": 2048 }`.
-Only PDF and TXT documents from 1 byte to 10 MiB are accepted. The response contains
-`uploadUrl`, `key`, `expiresIn` (300 seconds), and `requiredHeaders`. Send the original
-file as the body of a direct `PUT` to that URL with the returned headers. The exact
-Content-Length and Content-Type are signed; the browser sets Content-Length from the
-File body automatically. Do not set it manually or wrap the file in FormData.
-
-Signing requires an API Gateway authorizer's verified `claims.sub` or `principalId`.
-There is currently no authorizer/login configured, so deployed signing requests return
-401 until that integration is implemented. A client-provided user ID is rejected.
-For local development only, the dev SAM example sets `ALLOW_LOCAL_UPLOADS=true`;
-the bypass also requires SAM's `AWS_SAM_LOCAL=true`. Existing `env.dev.json` files
-need that setting added explicitly. Never use the bypass for production resources.
-
-The local AWS profile needs `s3:PutObject` on the bucket's `uploads/*` prefix and
-`s3:ListBucket` on the bucket with that prefix permitted. SAM
-does not create the bucket or its CORS rules: review and apply the dev Terraform
-configuration separately, using the appropriate AWS profile. The frontend origin
-must match `upload_allowed_origins` exactly (default: `http://localhost:3000`).
-
-The endpoint validates declared metadata, not file contents. File inspection, quotas,
-metadata persistence, upload confirmation, and downloads remain future work. Uploads
-are listed by `GET /files/`. Presigned URLs can
-be reused until expiry; treat them as temporary credentials and do not log them.
-
-`GET /files/` returns `{ "files": [{ "key": "uploads/...", "sizeBytes": 2048,
-"lastModified": "2026-10-11T00:00:00+00:00" }], "nextToken": null }`. It requires
-the same identity as signing, returns up to 100 objects per request, and accepts
-`?continuationToken=...` for subsequent pages. The server always chooses the owner
-prefix; clients cannot select another user's files. Local SAM uploads share the
-`local-development` identity. Existing uploads appear by their generated keys;
-original filenames were not stored. An empty list means no objects in that prefix;
-storage/permission errors return 503.
-
-Run the API's offline tests from this directory:
+The tests run offline, with S3 and MongoDB mocked:
 
 ```bash
-.venv/bin/python -m unittest discover -s tests -v
+uv run python -m unittest discover -s tests -v
 ```
