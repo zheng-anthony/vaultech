@@ -92,3 +92,8 @@ Desktop.ini
 !.vscode/settings.json
 !.vscode/tasks.json
 !.vscode/launch.json
+
+# Coding-agent skills and config
+.agents/
+.codex/
+skills-lock.json
