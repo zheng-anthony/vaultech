@@ -9,6 +9,7 @@ const nextConfig: NextConfig = {
     return [
       { source: "/files", destination: `${apiBaseUrl}/files/` },
       { source: "/files/presign", destination: `${apiBaseUrl}/files/presign` },
+      { source: "/files/confirm", destination: `${apiBaseUrl}/files/confirm` },
     ];
   },
 };

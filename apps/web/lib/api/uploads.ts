@@ -89,4 +89,20 @@ export async function uploadDocument(
   if (!upload.ok) {
     throw new Error(`Upload failed (HTTP ${upload.status}). Try again to request a fresh upload URL.`);
   }
+
+  // Tell the API the file is in storage so it can mark the record uploaded.
+  const confirmation = await fetch("/files/confirm", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ key: ticket.key }),
+    cache: "no-store",
+  });
+  if (!confirmation.ok) {
+    const result: unknown = await confirmation.json().catch(() => null);
+    throw new Error(
+      isRecord(result) && typeof result.message === "string"
+        ? result.message
+        : `Unable to confirm the upload (HTTP ${confirmation.status}).`,
+    );
+  }
 }
