@@ -47,7 +47,6 @@ lerna-debug.log*
 !.env.example
 !.env.sample
 !.env.template
-services/api/env.*.json
 *.pem
 *.key
 *.crt
@@ -75,21 +74,8 @@ htmlcov/
 .eggs/
 pip-wheel-metadata/
 *.whl
-services/**/function.zip
-services/**/.aws-sam/
 services/**/.serverless/
 
-# Terraform / infra
-infra/**/.terraform/
-infra/**/*.tfstate
-infra/**/*.tfstate.*
-infra/**/.terraform.tfstate.lock.info
-infra/**/crash.log
-infra/**/crash.*.log
-infra/**/*.tfvars
-infra/**/*.tfvars.json
-!infra/**/*.tfvars.example
-!infra/**/*.tfvars.sample
 
 # OS files
 .DS_Store
