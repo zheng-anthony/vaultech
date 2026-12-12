@@ -18,25 +18,34 @@ uv run uvicorn main:app --app-dir src --reload --port 3001
 - The frontend (`apps/web`) proxies `/files/*` to `http://127.0.0.1:3001` by default.
   You can change this with `API_BASE_URL`.
 
-S3 calls use your normal AWS credentials (for example the `default` profile). That
-user needs `s3:PutObject`, `s3:GetObject` (used by confirm's size check) and
-`s3:ListBucket` on the bucket's `uploads/` prefix. The bucket's CORS rules must allow
-`PUT` from the frontend origin.
+Storage is any S3-compatible service, set up for Cloudflare R2. The API token needs
+read and write access to the bucket, and the bucket's CORS rules must allow `PUT`
+from the frontend origin with the `Content-Type` and `Content-Length` headers.
 
 ## Configuration (`.env`, git-ignored)
 
 | Variable | Purpose |
 |---|---|
-| `FILES_BUCKET` | S3 bucket for uploads |
+| `FILES_BUCKET` | Name of the storage bucket |
+| `S3_ENDPOINT_URL` | Storage endpoint, such as `https://<account-id>.r2.cloudflarestorage.com`. Leave unset to use AWS S3. |
+| `S3_ACCESS_KEY_ID`, `S3_SECRET_ACCESS_KEY` | Storage API token. Leave unset to use AWS's normal credential lookup. |
 | `MONGODB_URI` | MongoDB connection string |
 | `MONGODB_DB` | Database name (default `vaultech`) |
-| `DEV_USER_ID` | Fixed user for local development. Without it every request gets 401. |
+| `APP_PASSWORD` | Shared password for the whole app. Unset means no password screen. |
+| `DEFAULT_USER_ID` | The single user everyone acts as (default `owner`). Old name: `DEV_USER_ID`. |
 
-## Identity
+## Access
 
-There is no login yet. `current_user()` in `src/handlers/files.py` returns
-`DEV_USER_ID`, and a real auth provider will replace only that function. Clients can
-never choose a user ID, and every key and query is scoped to the current user.
+There are no user accounts. Everyone acts as one user, `DEFAULT_USER_ID`, so every
+key and query is scoped to that user.
+
+If `APP_PASSWORD` is set, `POST /auth/login` with `{ "password": "..." }` sets a
+signed, expiring, HTTP-only cookie, and every `/files` route requires it (401
+otherwise). `GET /auth/session` reports whether the cookie is valid, and
+`POST /auth/logout` clears it. Set `APP_PASSWORD` to a long random value wherever the
+API is reachable from the internet. Leave it unset locally and the gate is off.
+Changing the password signs everyone out. Real accounts would replace `current_user()`
+in `src/handlers/auth.py`.
 
 ## Upload flow
 

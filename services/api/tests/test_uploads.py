@@ -13,6 +13,7 @@ from pymongo.errors import PyMongoError
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 from config import Settings
+from handlers import files
 from main import app
 
 VALID = {"filename": "report.pdf", "contentType": "application/pdf", "sizeBytes": 2048}
@@ -20,10 +21,11 @@ VALID = {"filename": "report.pdf", "contentType": "application/pdf", "sizeBytes"
 
 class ApiTestCase(unittest.TestCase):
     def setUp(self):
-        self.settings = Settings(_env_file=None, files_bucket="test-bucket", dev_user_id="alice")
-        settings_patch = patch("handlers.files.get_settings", return_value=self.settings)
-        settings_patch.start()
-        self.addCleanup(settings_patch.stop)
+        self.settings = Settings(_env_file=None, files_bucket="test-bucket", default_user_id="alice")
+        for target in ("handlers.files.get_settings", "handlers.auth.get_settings"):
+            settings_patch = patch(target, return_value=self.settings)
+            settings_patch.start()
+            self.addCleanup(settings_patch.stop)
 
         self.s3 = Mock()
         self.s3.generate_presigned_url.return_value = "https://test-bucket.s3.amazonaws.com/signed"
@@ -43,20 +45,19 @@ class ApiTestCase(unittest.TestCase):
 
 
 class IdentityTests(ApiTestCase):
-    def test_without_a_user_nothing_is_signed_or_stored(self):
-        self.settings.dev_user_id = None
-        response = self.presign()
-        self.assertEqual(response.status_code, 401)
-        self.assertIn("message", response.json())
-        self.s3.generate_presigned_url.assert_not_called()
-        self.files.insert_one.assert_not_called()
+    def test_requests_run_as_the_default_user(self):
+        self.presign()
+        self.assertEqual(self.files.insert_one.call_args.args[0]["userId"], "alice")
 
-    def test_user_ids_with_path_characters_are_rejected(self):
+    def test_default_user_ids_with_path_characters_are_rejected(self):
         for user_id in ["alice/bob", "../bob", "", "a" * 129]:
             with self.subTest(user_id=user_id):
-                self.settings.dev_user_id = user_id
-                self.assertEqual(self.presign().status_code, 401)
+                self.settings.default_user_id = user_id
+                response = self.presign()
+                self.assertEqual(response.status_code, 503)
+                self.assertIn("message", response.json())
         self.s3.generate_presigned_url.assert_not_called()
+        self.files.insert_one.assert_not_called()
 
 
 class PresignTests(ApiTestCase):
@@ -135,6 +136,33 @@ class PresignTests(ApiTestCase):
         self.assertEqual(query["X-Amz-Expires"], ["300"])
 
 
+class StorageClientTests(unittest.TestCase):
+    def build(self, **overrides):
+        settings = Settings(_env_file=None, **overrides)
+        files.get_s3_client.cache_clear()
+        self.addCleanup(files.get_s3_client.cache_clear)
+        with patch("handlers.files.get_settings", return_value=settings), \
+                patch("handlers.files.boto3.client") as client:
+            files.get_s3_client()
+        return client.call_args.kwargs
+
+    def test_r2_settings_are_passed_to_the_client(self):
+        kwargs = self.build(
+            s3_endpoint_url="https://acct.r2.cloudflarestorage.com",
+            s3_access_key_id="key-id", s3_secret_access_key="secret",
+        )
+        self.assertEqual(kwargs["endpoint_url"], "https://acct.r2.cloudflarestorage.com")
+        self.assertEqual(kwargs["aws_access_key_id"], "key-id")
+        self.assertEqual(kwargs["aws_secret_access_key"], "secret")
+        self.assertEqual(kwargs["region_name"], "auto")
+
+    def test_without_an_endpoint_the_client_uses_aws_defaults(self):
+        kwargs = self.build()
+        self.assertIsNone(kwargs["endpoint_url"])
+        self.assertIsNone(kwargs["aws_access_key_id"])
+        self.assertIsNone(kwargs["region_name"])
+
+
 class ListTests(ApiTestCase):
     def test_listing_uses_the_user_prefix_and_serializes_metadata(self):
         self.s3.list_objects_v2.return_value = {"Contents": [{
@@ -154,7 +182,7 @@ class ListTests(ApiTestCase):
         })
 
     def test_anonymous_listing_never_contacts_storage(self):
-        self.settings.dev_user_id = None
+        self.settings.app_password = "pw"
         self.assertEqual(self.client.get("/files/").status_code, 401)
         self.s3.list_objects_v2.assert_not_called()
 

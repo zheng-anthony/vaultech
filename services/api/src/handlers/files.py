@@ -1,28 +1,25 @@
 import os
-import re
 from datetime import datetime, timezone
 from functools import lru_cache
-from typing import Annotated
 from uuid import uuid4
 
 import boto3
 from botocore.config import Config
 from botocore.exceptions import BotoCoreError, ClientError
-from fastapi import APIRouter, Depends, HTTPException, Query
-from fastapi.responses import JSONResponse
+from fastapi import APIRouter, Query
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 from pymongo.errors import PyMongoError
 
 from config import get_settings
 from db import get_files_collection
+from handlers.auth import CurrentUser
+from responses import error_response, json_response
 
 router = APIRouter()
 
 MAX_UPLOAD_BYTES = 10 * 1024 * 1024
 UPLOAD_EXPIRY_SECONDS = 300
 DOCUMENT_TYPES = {".pdf": "application/pdf", ".txt": "text/plain"}
-# The user ID becomes a storage key segment, so it must not contain "/" or other odd characters.
-SAFE_SUBJECT = re.compile(r"[A-Za-z0-9_-]{1,128}")
 
 PRESIGN_MESSAGE = "Provide a PDF or TXT filename, matching contentType, and sizeBytes between 1 and 10485760."
 CONFIRM_MESSAGE = "Provide the key of an uploaded document."
@@ -56,30 +53,17 @@ class ConfirmRequest(BaseModel):
 
 @lru_cache(maxsize=1)
 def get_s3_client():
-    return boto3.client("s3", config=Config(signature_version="s3v4"))
-
-
-def json_response(status: int, body: dict):
-    return JSONResponse(status_code=status, content=body, headers={"Cache-Control": "no-store"})
-
-
-def error_response(status: int, message: str):
-    return json_response(status, {"message": message})
-
-
-def validation_message(path: str):
-    return CONFIRM_MESSAGE if path.endswith("/confirm") else PRESIGN_MESSAGE
-
-
-def current_user() -> str:
-    """Return the caller's user ID. Replace this with real auth later."""
-    user_id = get_settings().dev_user_id
-    if user_id and SAFE_SUBJECT.fullmatch(user_id):
-        return user_id
-    raise HTTPException(status_code=401, detail="Sign in to continue.")
-
-
-CurrentUser = Annotated[str, Depends(current_user)]
+    settings = get_settings()
+    return boto3.client(
+        "s3",
+        # With no endpoint, boto3 talks to AWS S3 using its normal credential lookup.
+        endpoint_url=settings.s3_endpoint_url or None,
+        aws_access_key_id=settings.s3_access_key_id or None,
+        aws_secret_access_key=settings.s3_secret_access_key or None,
+        # R2 has a single global region called "auto".
+        region_name="auto" if settings.s3_endpoint_url else None,
+        config=Config(signature_version="s3v4"),
+    )
 
 
 def files_prefix(user_id: str):

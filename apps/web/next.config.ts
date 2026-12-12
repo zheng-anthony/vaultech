@@ -10,6 +10,8 @@ const nextConfig: NextConfig = {
       { source: "/files", destination: `${apiBaseUrl}/files/` },
       { source: "/files/presign", destination: `${apiBaseUrl}/files/presign` },
       { source: "/files/confirm", destination: `${apiBaseUrl}/files/confirm` },
+      { source: "/auth/session", destination: `${apiBaseUrl}/auth/session` },
+      { source: "/auth/login", destination: `${apiBaseUrl}/auth/login` },
     ];
   },
 };

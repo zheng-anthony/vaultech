@@ -1,20 +1,37 @@
+import logging
+
 from fastapi import FastAPI, Request
 from fastapi.exceptions import RequestValidationError
 from starlette.exceptions import HTTPException
 
-from handlers import files
+from config import get_settings
+from handlers import auth, files
+from responses import error_response
 
 app = FastAPI(title="Vaultech API")
+app.include_router(auth.router, prefix="/auth")
 app.include_router(files.router, prefix="/files")
+
+if not get_settings().app_password:
+    logging.getLogger("uvicorn.error").warning(
+        "APP_PASSWORD is not set: the API is open to anyone who can reach it.",
+    )
 
 
 # Keep every error in the {"message": ...} shape the frontend reads.
 @app.exception_handler(HTTPException)
 def http_error(request: Request, exc: HTTPException):
-    return files.error_response(exc.status_code, str(exc.detail))
+    return error_response(exc.status_code, str(exc.detail))
 
 
 @app.exception_handler(RequestValidationError)
 def validation_error(request: Request, exc: RequestValidationError):
     # Bad request bodies are 400s with a readable message, not FastAPI's default 422.
-    return files.error_response(400, files.validation_message(request.url.path))
+    path = request.url.path
+    if path.endswith("/login"):
+        message = "Enter the password."
+    elif path.endswith("/confirm"):
+        message = files.CONFIRM_MESSAGE
+    else:
+        message = files.PRESIGN_MESSAGE
+    return error_response(400, message)
