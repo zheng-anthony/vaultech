@@ -18,17 +18,66 @@ uv run uvicorn main:app --app-dir src --reload --port 3001
 - The frontend (`apps/web`) proxies `/files/*` to `http://127.0.0.1:3001` by default.
   You can change this with `API_BASE_URL`.
 
-Storage is any S3-compatible service, set up for Cloudflare R2. The API token needs
-read and write access to the bucket, and the bucket's CORS rules must allow `PUT`
-from the frontend origin with the `Content-Type` and `Content-Length` headers.
+## Storage setup (AWS S3, done by hand in the console)
+
+There is no infrastructure-as-code, so this checklist is the record of what exists.
+
+1. **Budget.** In AWS Budgets, create a monthly cost budget (about $5) with an email alert
+   before creating anything else.
+2. **Bucket.** Create a bucket in one region (the same value goes in `S3_REGION`).
+   Leave ACLs disabled and **Block all public access on**. Default encryption (SSE-S3)
+   is already on.
+3. **CORS.** On the bucket, Permissions > Cross-origin resource sharing, so the browser
+   can `PUT` straight to S3. Replace the origins with your own:
+
+   ```json
+   [
+     {
+       "AllowedOrigins": ["http://localhost:3000", "https://your-web-origin.example"],
+       "AllowedMethods": ["PUT", "GET", "HEAD"],
+       "AllowedHeaders": ["*"],
+       "ExposeHeaders": ["ETag"],
+       "MaxAgeSeconds": 300
+     }
+   ]
+   ```
+
+4. **IAM user.** Create a dedicated user with no console access and this inline policy
+   (replace `BUCKET`). It can only touch the `uploads/` prefix:
+
+   ```json
+   {
+     "Version": "2012-10-17",
+     "Statement": [
+       {
+         "Effect": "Allow",
+         "Action": ["s3:PutObject", "s3:GetObject"],
+         "Resource": "arn:aws:s3:::BUCKET/uploads/*"
+       },
+       {
+         "Effect": "Allow",
+         "Action": "s3:ListBucket",
+         "Resource": "arn:aws:s3:::BUCKET",
+         "Condition": { "StringLike": { "s3:prefix": ["uploads/*"] } }
+       }
+     ]
+   }
+   ```
+
+   Create an access key for the user and put it in `.env`. Presigned URLs are signed
+   with this user's permissions, and `GetObject` is also what `head_object` needs.
+
+Any S3-compatible service also works (for example Cloudflare R2 or MinIO): set
+`S3_ENDPOINT_URL` and the matching keys.
 
 ## Configuration (`.env`, git-ignored)
 
 | Variable | Purpose |
 |---|---|
 | `FILES_BUCKET` | Name of the storage bucket |
-| `S3_ENDPOINT_URL` | Storage endpoint, such as `https://<account-id>.r2.cloudflarestorage.com`. Leave unset to use AWS S3. |
-| `S3_ACCESS_KEY_ID`, `S3_SECRET_ACCESS_KEY` | Storage API token. Leave unset to use AWS's normal credential lookup. |
+| `S3_REGION` | Region of the bucket, such as `us-east-1`. Needed for AWS S3 because presigned URLs are signed for one region. |
+| `S3_ENDPOINT_URL` | Only for S3-compatible services, such as `https://<account-id>.r2.cloudflarestorage.com`. Leave unset for AWS S3. |
+| `S3_ACCESS_KEY_ID`, `S3_SECRET_ACCESS_KEY` | The IAM user's access key. Leave unset to use AWS's normal credential lookup. |
 | `MONGODB_URI` | MongoDB connection string |
 | `MONGODB_DB` | Database name (default `vaultech`) |
 | `APP_PASSWORD` | Shared password for the whole app. Unset means no password screen. |

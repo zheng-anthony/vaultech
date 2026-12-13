@@ -60,8 +60,9 @@ def get_s3_client():
         endpoint_url=settings.s3_endpoint_url or None,
         aws_access_key_id=settings.s3_access_key_id or None,
         aws_secret_access_key=settings.s3_secret_access_key or None,
-        # R2 has a single global region called "auto".
-        region_name="auto" if settings.s3_endpoint_url else None,
+        # AWS S3 signs presigned URLs for one region, so set S3_REGION to the bucket's
+        # region. R2 has a single global region called "auto".
+        region_name=settings.s3_region or ("auto" if settings.s3_endpoint_url else None),
         config=Config(signature_version="s3v4"),
     )
 

@@ -11,8 +11,12 @@ ENV_FILE = Path(__file__).resolve().parents[1] / ".env"
 class Settings(BaseSettings):
     model_config = SettingsConfigDict(env_file=ENV_FILE, extra="ignore", populate_by_name=True)
 
-    # Object storage. Works with any S3-compatible service (Cloudflare R2, AWS S3).
+    # Object storage: AWS S3 by default. Any S3-compatible service also works
+    # (Cloudflare R2, MinIO) by setting s3_endpoint_url.
     files_bucket: str = ""
+    # Region of the bucket (e.g. us-east-1). Required for AWS S3, because presigned
+    # URLs are signed for one region. Not needed with an endpoint (R2 uses "auto").
+    s3_region: str | None = None
     s3_endpoint_url: str | None = None  # unset means AWS S3
     s3_access_key_id: str | None = None
     s3_secret_access_key: str | None = None

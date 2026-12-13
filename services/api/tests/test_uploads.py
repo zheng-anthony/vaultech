@@ -162,6 +162,20 @@ class StorageClientTests(unittest.TestCase):
         self.assertIsNone(kwargs["aws_access_key_id"])
         self.assertIsNone(kwargs["region_name"])
 
+    def test_aws_s3_uses_the_configured_region_and_no_endpoint(self):
+        kwargs = self.build(
+            s3_region="us-west-2", s3_access_key_id="key-id", s3_secret_access_key="secret",
+        )
+        self.assertIsNone(kwargs["endpoint_url"])
+        self.assertEqual(kwargs["region_name"], "us-west-2")
+        self.assertEqual(kwargs["aws_access_key_id"], "key-id")
+
+    def test_an_explicit_region_wins_over_the_r2_default(self):
+        kwargs = self.build(
+            s3_endpoint_url="http://localhost:9000", s3_region="us-east-1",
+        )
+        self.assertEqual(kwargs["region_name"], "us-east-1")
+
 
 class ListTests(ApiTestCase):
     def test_listing_uses_the_user_prefix_and_serializes_metadata(self):
