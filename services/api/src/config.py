@@ -24,6 +24,9 @@ class Settings(BaseSettings):
     api_secret_access_key: str | None = None
     # Queue that S3 sends upload events to. Only the worker needs it.
     sqs_queue_url: str = ""
+    # Run the queue worker as a thread inside the API process. This lets one free web
+    # service do both jobs. Leave false if you run `python -m worker` separately.
+    run_worker: bool = False
     # Long polling: how long a receive call waits for a message before returning empty.
     sqs_wait_seconds: int = 20
     mongodb_uri: str = ""

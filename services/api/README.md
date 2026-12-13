@@ -13,15 +13,21 @@ uv sync
 uv run uvicorn main:app --app-dir src --reload --port 3001
 ```
 
-Uploads are marked `uploaded` by a separate worker process. In a second terminal, from
-`src`:
+Uploads are marked `uploaded` by a queue worker. Either:
 
-```bash
-cd src
-uv run python -m worker
-```
+- set `RUN_WORKER=true` in `.env`, and the API starts the worker as a background thread
+  (one command, and the setup used on the free Render web service), or
+- leave it false and run the worker as its own process in a second terminal:
 
-Without it, uploads stay `pending` and the web app shows "Processing…" until it gives up.
+  ```bash
+  cd src
+  uv run python -m worker
+  ```
+
+Without a worker, uploads stay `pending` and the web app shows "Processing…" until it
+gives up. Don't run both against the same queue. It is safe, since updates are
+idempotent, but redundant. If a web service sleeps (free hosting), queued messages wait
+in SQS and are processed when it wakes.
 
 - `--reload` restarts the server when code changes. There is no build step.
 - Interactive API docs: http://127.0.0.1:3001/docs
@@ -128,6 +134,25 @@ the queue. Create these in the same region as the bucket, one set per environmen
 
 Never write anything under `uploads/` from the worker. It would trigger new events.
 
+## Why the worker can run inside the API
+
+The usual design is a separate worker service. On Render that costs money (background
+workers have no free tier), so with `RUN_WORKER=true` the API runs the same worker as a
+background thread and one free web service does both jobs. This is a deliberate
+compromise, not the ideal layout:
+
+- It shares the API's process: a deploy or crash stops both, and the thread only runs
+  while the service is awake. Free Render services sleep after about 15 minutes without
+  incoming requests.
+- That is fine for uploads made through the app, because presigning wakes the API and the
+  browser keeps polling until the upload is processed. Messages that arrive while the
+  service sleeps wait safely in SQS, and so do retries.
+- The worker loop catches and logs every error and keeps going, so a failure doesn't end
+  the thread quietly.
+- The handler code is the same either way. To move to a separate worker or to a Lambda
+  trigger later, set `RUN_WORKER=false` and run `python -m worker` (or call
+  `processing.handle_message` from the new consumer). Nothing else changes.
+
 ## Configuration (`.env`, git-ignored)
 
 | Variable | Purpose |
@@ -137,6 +162,7 @@ Never write anything under `uploads/` from the worker. It would trigger new even
 | `S3_ENDPOINT_URL` | Only for S3-compatible services, such as `https://<account-id>.r2.cloudflarestorage.com`. Leave unset for AWS S3. |
 | `API_ACCESS_KEY_ID`, `API_SECRET_ACCESS_KEY` | The IAM user's access key. Leave unset to use AWS's normal credential lookup. |
 | `SQS_QUEUE_URL` | URL of the queue S3 sends upload events to. Only the worker needs it. |
+| `RUN_WORKER` | `true` runs the queue worker as a thread inside the API (default `false`) |
 | `SQS_WAIT_SECONDS` | Long-poll wait per receive call (default 20) |
 | `MONGODB_URI` | MongoDB connection string |
 | `MONGODB_DB` | Database name (default `vaultech`) |

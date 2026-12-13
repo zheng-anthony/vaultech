@@ -1,6 +1,8 @@
 """Long-polls the upload queue and marks uploaded files in MongoDB.
 
-Run from the src directory:  uv run python -m worker
+Two ways to run it:
+- As its own process, from the src directory:  uv run python -m worker
+- Inside the API process, as a background thread: set RUN_WORKER=true (see main.py)
 """
 
 import logging
@@ -16,7 +18,12 @@ from processing import handle_message
 logger = logging.getLogger("worker")
 
 ERROR_PAUSE_SECONDS = 5
-stop = threading.Event()
+
+
+def configure_logging() -> None:
+    # Does nothing if logging is already set up. Uvicorn only configures its own
+    # loggers, so without this the worker's INFO lines would be dropped in the API.
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
 
 
 def get_sqs_client():
@@ -48,30 +55,46 @@ def process_messages(sqs, queue_url: str, messages: list[dict]) -> None:
             logger.exception("Could not delete message %s", message.get("MessageId"))
 
 
-def run() -> None:
+def run(stop: threading.Event) -> None:
+    """Poll until `stop` is set. Never raises, so a thread running this cannot die quietly."""
+    configure_logging()
     settings = get_settings()
     if not settings.sqs_queue_url:
-        raise SystemExit("SQS_QUEUE_URL is not set.")
+        logger.error("SQS_QUEUE_URL is not set, so no uploads will be processed.")
+        return
 
-    sqs = get_sqs_client()
+    sqs = None
     logger.info("Listening on %s", settings.sqs_queue_url)
     while not stop.is_set():
         try:
+            if sqs is None:
+                sqs = get_sqs_client()
             response = sqs.receive_message(
                 QueueUrl=settings.sqs_queue_url,
                 MaxNumberOfMessages=10,
                 WaitTimeSeconds=settings.sqs_wait_seconds,
             )
-        except (BotoCoreError, ClientError):
-            logger.exception("Could not read the queue; trying again shortly")
+            process_messages(sqs, settings.sqs_queue_url, response.get("Messages", []))
+        except Exception:
+            # Credentials, network and AWS errors all end up here. Keep going.
+            logger.exception("Worker loop error; trying again shortly")
             stop.wait(ERROR_PAUSE_SECONDS)
-            continue
-        process_messages(sqs, settings.sqs_queue_url, response.get("Messages", []))
     logger.info("Stopped")
 
 
+def start_in_background(stop: threading.Event) -> threading.Thread:
+    thread = threading.Thread(target=run, args=(stop,), name="upload-worker", daemon=True)
+    thread.start()
+    return thread
+
+
 def main() -> None:
-    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
+    configure_logging()
+    if not get_settings().sqs_queue_url:
+        raise SystemExit("SQS_QUEUE_URL is not set.")
+
+    stop = threading.Event()
+
     def request_stop(*_):
         if stop.is_set():
             raise SystemExit("Stopped immediately")
@@ -82,7 +105,7 @@ def main() -> None:
     # First signal: finish the current batch, then exit. Second signal: exit now.
     for signum in (signal.SIGINT, signal.SIGTERM):
         signal.signal(signum, request_stop)
-    run()
+    run(stop)
 
 
 if __name__ == "__main__":

@@ -1,4 +1,6 @@
 import logging
+import threading
+from contextlib import asynccontextmanager
 
 from fastapi import FastAPI, Request
 from fastapi.exceptions import RequestValidationError
@@ -7,8 +9,23 @@ from starlette.exceptions import HTTPException
 from config import get_settings
 from handlers import auth, files
 from responses import error_response
+from worker import start_in_background
 
-app = FastAPI(title="Vaultech API")
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    # With RUN_WORKER=true, the queue worker runs as a thread in this process, so a
+    # single web service does both jobs. Otherwise run `python -m worker` separately.
+    stop = threading.Event()
+    thread = start_in_background(stop) if get_settings().run_worker else None
+    yield
+    stop.set()
+    if thread:
+        # The thread is a daemon, so a long poll still in flight cannot block shutdown.
+        thread.join(timeout=2)
+
+
+app = FastAPI(title="Vaultech API", lifespan=lifespan)
 app.include_router(auth.router, prefix="/auth")
 app.include_router(files.router, prefix="/files")
 
