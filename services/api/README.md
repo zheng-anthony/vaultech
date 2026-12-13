@@ -13,6 +13,16 @@ uv sync
 uv run uvicorn main:app --app-dir src --reload --port 3001
 ```
 
+Uploads are marked `uploaded` by a separate worker process. In a second terminal, from
+`src`:
+
+```bash
+cd src
+uv run python -m worker
+```
+
+Without it, uploads stay `pending` and the web app shows "Processing…" until it gives up.
+
 - `--reload` restarts the server when code changes. There is no build step.
 - Interactive API docs: http://127.0.0.1:3001/docs
 - The frontend (`apps/web`) proxies `/files/*` to `http://127.0.0.1:3001` by default.
@@ -70,6 +80,54 @@ There is no infrastructure-as-code, so this checklist is the record of what exis
 Any S3-compatible service also works (for example Cloudflare R2 or MinIO): set
 `S3_ENDPOINT_URL` and the matching keys.
 
+## Queue setup (AWS SQS, done by hand in the console)
+
+S3 sends an event to a queue for every new object under `uploads/`, and the worker reads
+the queue. Create these in the same region as the bucket, one set per environment
+(`vaultech-dev-...`, `vaultech-prod-...`), in this order:
+
+1. **Dead-letter queue** `vaultech-<env>-uploads-dlq`: Standard, message retention 14 days.
+2. **Queue** `vaultech-<env>-uploads`: Standard, visibility timeout 60 seconds, receive
+   message wait time 20 seconds (long polling), dead-letter queue enabled with the DLQ's
+   ARN and maximum receives 5.
+3. **Queue access policy** (queue > Access policy > Edit), so only your bucket can send:
+
+   ```json
+   {
+     "Version": "2012-10-17",
+     "Statement": [
+       {
+         "Sid": "AllowS3ToSendMessages",
+         "Effect": "Allow",
+         "Principal": { "Service": "s3.amazonaws.com" },
+         "Action": "sqs:SendMessage",
+         "Resource": "QUEUE_ARN",
+         "Condition": {
+           "ArnEquals": { "aws:SourceArn": "arn:aws:s3:::BUCKET" },
+           "StringEquals": { "aws:SourceAccount": "ACCOUNT_ID" }
+         }
+       }
+     ]
+   }
+   ```
+
+4. **Bucket event notification** (bucket > Properties > Event notifications > Create):
+   prefix `uploads/`, event type "All object create events", destination the queue. S3
+   rejects this step if the access policy from step 3 is missing. Events are not sent for
+   files uploaded before the notification existed.
+5. **IAM**: add this statement to the environment's IAM policy so the worker can read the
+   queue:
+
+   ```json
+   {
+     "Effect": "Allow",
+     "Action": ["sqs:ReceiveMessage", "sqs:DeleteMessage", "sqs:GetQueueAttributes"],
+     "Resource": "QUEUE_ARN"
+   }
+   ```
+
+Never write anything under `uploads/` from the worker. It would trigger new events.
+
 ## Configuration (`.env`, git-ignored)
 
 | Variable | Purpose |
@@ -77,7 +135,9 @@ Any S3-compatible service also works (for example Cloudflare R2 or MinIO): set
 | `FILES_BUCKET` | Name of the storage bucket |
 | `S3_REGION` | Region of the bucket, such as `us-east-1`. Needed for AWS S3 because presigned URLs are signed for one region. |
 | `S3_ENDPOINT_URL` | Only for S3-compatible services, such as `https://<account-id>.r2.cloudflarestorage.com`. Leave unset for AWS S3. |
-| `S3_ACCESS_KEY_ID`, `S3_SECRET_ACCESS_KEY` | The IAM user's access key. Leave unset to use AWS's normal credential lookup. |
+| `API_ACCESS_KEY_ID`, `API_SECRET_ACCESS_KEY` | The IAM user's access key. Leave unset to use AWS's normal credential lookup. |
+| `SQS_QUEUE_URL` | URL of the queue S3 sends upload events to. Only the worker needs it. |
+| `SQS_WAIT_SECONDS` | Long-poll wait per receive call (default 20) |
 | `MONGODB_URI` | MongoDB connection string |
 | `MONGODB_DB` | Database name (default `vaultech`) |
 | `APP_PASSWORD` | Shared password for the whole app. Unset means no password screen. |
@@ -104,10 +164,14 @@ in `src/handlers/auth.py`.
    `requiredHeaders`. The URL is returned only if the record was saved.
 2. The browser sends the file in a `PUT` to `uploadUrl`, with the returned headers.
    Content-Length and Content-Type are signed.
-3. `POST /files/confirm` with `{ "key": "..." }`. The API checks that the object
-   exists and has the declared size, then marks the record `uploaded`. Confirming
-   twice is harmless. An unknown key or another user's key gets 404, and an
-   unfinished or mismatched upload gets 409.
+3. S3 sends an event to the queue, and the worker (`src/worker.py`) marks the record
+   `uploaded`. If the object's size differs from the declared size, the record becomes
+   `failed` with a `failedReason`. Events can arrive twice, so every change is a
+   conditional update, and a repeat does nothing. A message that keeps failing moves to
+   the dead-letter queue after 5 tries.
+4. `GET /files/status?key=...` returns `{ "key", "status", "failedReason"? }` for the
+   caller's own upload (404 for any other key). The web app polls it until the status is
+   `uploaded` or `failed`.
 
 `GET /files/` lists up to 100 objects under the user's prefix, with
 `?continuationToken=` for the next page.

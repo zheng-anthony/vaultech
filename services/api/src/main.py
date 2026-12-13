@@ -30,8 +30,8 @@ def validation_error(request: Request, exc: RequestValidationError):
     path = request.url.path
     if path.endswith("/login"):
         message = "Enter the password."
-    elif path.endswith("/confirm"):
-        message = files.CONFIRM_MESSAGE
+    elif path.endswith("/status"):
+        message = files.STATUS_MESSAGE
     else:
         message = files.PRESIGN_MESSAGE
     return error_response(400, message)

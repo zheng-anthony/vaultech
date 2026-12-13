@@ -22,7 +22,7 @@ UPLOAD_EXPIRY_SECONDS = 300
 DOCUMENT_TYPES = {".pdf": "application/pdf", ".txt": "text/plain"}
 
 PRESIGN_MESSAGE = "Provide a PDF or TXT filename, matching contentType, and sizeBytes between 1 and 10485760."
-CONFIRM_MESSAGE = "Provide the key of an uploaded document."
+STATUS_MESSAGE = "Provide the key of an uploaded document."
 
 
 class UploadRequest(BaseModel):
@@ -45,12 +45,6 @@ class UploadRequest(BaseModel):
         return self
 
 
-class ConfirmRequest(BaseModel):
-    model_config = ConfigDict(extra="forbid", strict=True)
-
-    key: str = Field(min_length=1, max_length=1024)
-
-
 @lru_cache(maxsize=1)
 def get_s3_client():
     settings = get_settings()
@@ -58,8 +52,8 @@ def get_s3_client():
         "s3",
         # With no endpoint, boto3 talks to AWS S3 using its normal credential lookup.
         endpoint_url=settings.s3_endpoint_url or None,
-        aws_access_key_id=settings.s3_access_key_id or None,
-        aws_secret_access_key=settings.s3_secret_access_key or None,
+        aws_access_key_id=settings.api_access_key_id or None,
+        aws_secret_access_key=settings.api_secret_access_key or None,
         # AWS S3 signs presigned URLs for one region, so set S3_REGION to the bucket's
         # region. R2 has a single global region called "auto".
         region_name=settings.s3_region or ("auto" if settings.s3_endpoint_url else None),
@@ -154,44 +148,18 @@ def presign_upload(request: UploadRequest, user_id: CurrentUser):
     })
 
 
-@router.post("/confirm")
-def confirm_upload(request: ConfirmRequest, user_id: CurrentUser):
-    """Mark a pending record uploaded once its file is really in storage."""
-    bucket = get_settings().files_bucket
-    if not bucket:
-        return error_response(503, "Upload storage is not configured.")
-
+@router.get("/status")
+def upload_status(user_id: CurrentUser, key: str = Query(min_length=1, max_length=1024)):
+    """Report where an upload is. The queue worker moves it from pending to uploaded."""
     try:
-        files = get_files_collection()
-        # Filtering on userId means one user can never confirm another user's file.
-        record = files.find_one({"key": request.key, "userId": user_id})
+        # Filtering on userId means one user can never read another user's status.
+        record = get_files_collection().find_one({"key": key, "userId": user_id})
     except PyMongoError:
-        return error_response(503, "Unable to confirm the upload. Please try again.")
+        return error_response(503, "Unable to check the upload. Please try again.")
     if record is None:
         return error_response(404, "No upload found for that key.")
-    if record.get("status") == "uploaded":
-        # Confirming twice is harmless.
-        return json_response(200, {"key": request.key, "status": "uploaded"})
 
-    # Don't trust the client's word: check the object exists and has the declared size.
-    try:
-        stored = get_s3_client().head_object(Bucket=bucket, Key=request.key)
-    except ClientError as error:
-        if error.response.get("Error", {}).get("Code") in {"404", "NoSuchKey", "NotFound"}:
-            return error_response(409, "The document has not finished uploading.")
-        return error_response(503, "Unable to confirm the upload. Please try again.")
-    except BotoCoreError:
-        return error_response(503, "Unable to confirm the upload. Please try again.")
-    if stored.get("ContentLength") != record.get("sizeBytes"):
-        return error_response(409, "The uploaded document does not match its declared size.")
-
-    try:
-        # Only a pending record changes, so a repeated or concurrent confirm is a no-op.
-        files.update_one(
-            {"key": request.key, "userId": user_id, "status": "pending"},
-            {"$set": {"status": "uploaded", "uploadedAt": datetime.now(timezone.utc)}},
-        )
-    except PyMongoError:
-        return error_response(503, "Unable to confirm the upload. Please try again.")
-
-    return json_response(200, {"key": request.key, "status": "uploaded"})
+    body = {"key": key, "status": record.get("status")}
+    if record.get("failedReason"):
+        body["failedReason"] = record["failedReason"]
+    return json_response(200, body)

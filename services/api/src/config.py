@@ -18,8 +18,14 @@ class Settings(BaseSettings):
     # URLs are signed for one region. Not needed with an endpoint (R2 uses "auto").
     s3_region: str | None = None
     s3_endpoint_url: str | None = None  # unset means AWS S3
-    s3_access_key_id: str | None = None
-    s3_secret_access_key: str | None = None
+    # Access key of the IAM user the API and worker run as. It covers S3 and SQS,
+    # depending on that user's policy. Leave unset to use AWS's normal credential lookup.
+    api_access_key_id: str | None = None
+    api_secret_access_key: str | None = None
+    # Queue that S3 sends upload events to. Only the worker needs it.
+    sqs_queue_url: str = ""
+    # Long polling: how long a receive call waits for a message before returning empty.
+    sqs_wait_seconds: int = 20
     mongodb_uri: str = ""
     mongodb_db: str = "vaultech"
     # One shared password for the whole app. Leave unset to turn the password gate off.

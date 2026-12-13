@@ -149,7 +149,7 @@ class StorageClientTests(unittest.TestCase):
     def test_r2_settings_are_passed_to_the_client(self):
         kwargs = self.build(
             s3_endpoint_url="https://acct.r2.cloudflarestorage.com",
-            s3_access_key_id="key-id", s3_secret_access_key="secret",
+            api_access_key_id="key-id", api_secret_access_key="secret",
         )
         self.assertEqual(kwargs["endpoint_url"], "https://acct.r2.cloudflarestorage.com")
         self.assertEqual(kwargs["aws_access_key_id"], "key-id")
@@ -164,7 +164,7 @@ class StorageClientTests(unittest.TestCase):
 
     def test_aws_s3_uses_the_configured_region_and_no_endpoint(self):
         kwargs = self.build(
-            s3_region="us-west-2", s3_access_key_id="key-id", s3_secret_access_key="secret",
+            s3_region="us-west-2", api_access_key_id="key-id", api_secret_access_key="secret",
         )
         self.assertIsNone(kwargs["endpoint_url"])
         self.assertEqual(kwargs["region_name"], "us-west-2")
@@ -217,60 +217,40 @@ class ListTests(ApiTestCase):
         self.assertEqual(self.client.get("/files/", params={"continuationToken": "bad"}).status_code, 400)
 
 
-class ConfirmTests(ApiTestCase):
+class StatusTests(ApiTestCase):
     KEY = "uploads/alice/123"
 
-    def setUp(self):
-        super().setUp()
-        self.files.find_one.return_value = {"key": self.KEY, "userId": "alice", "status": "pending", "sizeBytes": 2048}
-        self.s3.head_object.return_value = {"ContentLength": 2048}
+    def status(self, key=KEY):
+        return self.client.get("/files/status", params={"key": key})
 
-    def confirm(self, key=KEY):
-        return self.client.post("/files/confirm", json={"key": key})
-
-    def test_pending_record_is_marked_uploaded(self):
-        response = self.confirm()
+    def test_reports_the_status_of_the_users_own_upload(self):
+        self.files.find_one.return_value = {"key": self.KEY, "userId": "alice", "status": "uploaded"}
+        response = self.status()
         self.assertEqual(response.status_code, 200)
         self.assertEqual(response.json(), {"key": self.KEY, "status": "uploaded"})
         self.files.find_one.assert_called_once_with({"key": self.KEY, "userId": "alice"})
-        self.s3.head_object.assert_called_once_with(Bucket="test-bucket", Key=self.KEY)
-        query, update = self.files.update_one.call_args.args
-        self.assertEqual(query, {"key": self.KEY, "userId": "alice", "status": "pending"})
-        self.assertEqual(update["$set"]["status"], "uploaded")
-        self.assertIsInstance(update["$set"]["uploadedAt"], datetime)
 
-    def test_another_users_key_is_not_found(self):
+    def test_failed_uploads_include_the_reason(self):
+        self.files.find_one.return_value = {"status": "failed", "failedReason": "Wrong size."}
+        self.assertEqual(
+            self.status().json(), {"key": self.KEY, "status": "failed", "failedReason": "Wrong size."},
+        )
+
+    def test_unknown_or_another_users_key_is_not_found(self):
         self.files.find_one.return_value = None
-        self.assertEqual(self.confirm("uploads/bob/123").status_code, 404)
-        self.files.update_one.assert_not_called()
+        self.assertEqual(self.status("uploads/bob/123").status_code, 404)
 
-    def test_missing_object_is_a_conflict(self):
-        self.s3.head_object.side_effect = ClientError({"Error": {"Code": "404"}}, "HeadObject")
-        self.assertEqual(self.confirm().status_code, 409)
-        self.files.update_one.assert_not_called()
-
-    def test_size_mismatch_is_a_conflict(self):
-        self.s3.head_object.return_value = {"ContentLength": 1}
-        self.assertEqual(self.confirm().status_code, 409)
-        self.files.update_one.assert_not_called()
-
-    def test_already_uploaded_record_succeeds_without_changes(self):
-        self.files.find_one.return_value["status"] = "uploaded"
-        self.assertEqual(self.confirm().status_code, 200)
-        self.s3.head_object.assert_not_called()
-        self.files.update_one.assert_not_called()
+    def test_missing_key_is_rejected(self):
+        self.assertEqual(self.client.get("/files/status").status_code, 400)
+        self.assertEqual(self.status("").status_code, 400)
+        self.files.find_one.assert_not_called()
 
     def test_database_failure_is_reported(self):
-        self.files.update_one.side_effect = PyMongoError("down")
-        self.assertEqual(self.confirm().status_code, 503)
+        self.files.find_one.side_effect = PyMongoError("down")
+        self.assertEqual(self.status().status_code, 503)
 
-    def test_invalid_bodies_are_rejected(self):
-        for body in [{}, {"key": ""}, {"key": 5}, {"key": self.KEY, "status": "uploaded"}]:
-            with self.subTest(body=body):
-                response = self.client.post("/files/confirm", json=body)
-                self.assertEqual(response.status_code, 400)
-                self.assertIn("key", response.json()["message"])
-        self.files.update_one.assert_not_called()
+    def test_the_confirm_endpoint_is_gone(self):
+        self.assertEqual(self.client.post("/files/confirm", json={"key": self.KEY}).status_code, 404)
 
 
 if __name__ == "__main__":

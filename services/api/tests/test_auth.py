@@ -40,7 +40,7 @@ class GateTests(AuthTestCase):
     def test_every_files_route_requires_the_password(self):
         self.assertEqual(self.client.get("/files/").status_code, 401)
         self.assertEqual(self.client.post("/files/presign", json=VALID).status_code, 401)
-        self.assertEqual(self.client.post("/files/confirm", json={"key": "k"}).status_code, 401)
+        self.assertEqual(self.client.get("/files/status", params={"key": "k"}).status_code, 401)
         self.assertEqual(self.client.get("/auth/session").status_code, 401)
         self.s3.generate_presigned_url.assert_not_called()
         self.files.insert_one.assert_not_called()

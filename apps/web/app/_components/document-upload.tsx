@@ -1,26 +1,40 @@
 "use client";
 
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import type { FormEvent } from "react";
 import { uploadDocument } from "@/lib/api/uploads";
 
-type UploadStatus = "idle" | "preparing" | "uploading" | "success" | "error";
+type UploadStatus = "idle" | "preparing" | "uploading" | "processing" | "success" | "error";
 
 export function DocumentUpload() {
   const [file, setFile] = useState<File | null>(null);
   const [status, setStatus] = useState<UploadStatus>("idle");
   const [error, setError] = useState<string | null>(null);
-  const busy = status === "preparing" || status === "uploading";
+  const busy = status === "preparing" || status === "uploading" || status === "processing";
+  // Lets us stop polling for the upload's status if the component goes away.
+  const abortRef = useRef<AbortController | null>(null);
+
+  useEffect(() => () => abortRef.current?.abort(), []);
 
   async function handleSubmit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     if (!file || busy) return;
     setError(null);
     setStatus("preparing");
+    const controller = new AbortController();
+    abortRef.current = controller;
     try {
-      await uploadDocument(file, () => setStatus("uploading"));
+      await uploadDocument(
+        file,
+        {
+          onUploading: () => setStatus("uploading"),
+          onProcessing: () => setStatus("processing"),
+        },
+        controller.signal,
+      );
       setStatus("success");
     } catch (error) {
+      if (error instanceof DOMException && error.name === "AbortError") return;
       setError(error instanceof Error ? error.message : "Unable to upload the document.");
       setStatus("error");
     }
@@ -61,7 +75,7 @@ export function DocumentUpload() {
           disabled={!file || busy || status === "success"}
           className="mt-5 w-full rounded-full bg-ink px-6 py-4 text-base font-semibold text-canvas transition-[background-color,transform] duration-300 ease-out hover:-translate-y-0.5 focus-visible:outline-2 focus-visible:outline-offset-4 focus-visible:outline-ink disabled:cursor-not-allowed disabled:opacity-50 disabled:hover:translate-y-0 motion-reduce:transition-none motion-reduce:hover:translate-y-0"
         >
-          {status === "preparing" ? "Preparing upload…" : status === "uploading" ? "Uploading…" : status === "success" ? "Uploaded" : "Upload document"}
+          {status === "preparing" ? "Preparing upload…" : status === "uploading" ? "Uploading…" : status === "processing" ? "Processing…" : status === "success" ? "Uploaded" : "Upload document"}
         </button>
       </form>
       <div role="status" aria-live="polite" className="mt-4 text-sm empty:hidden">
