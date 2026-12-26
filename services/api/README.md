@@ -34,7 +34,9 @@ in SQS and are processed when it wakes.
 - The frontend (`apps/web`) proxies `/files/*` to `http://127.0.0.1:3001` by default.
   You can change this with `API_BASE_URL`.
 
-## Storage setup (AWS S3, done by hand in the console)
+## Storage setup (AWS S3, managed by Terraform)
+
+> The bucket, queues and IAM user below are defined in [`infra/`](../../infra/README.md). Change them there, not in the console. The steps below describe what Terraform creates and are kept as reference (the access key is still created by hand).
 
 There is no infrastructure-as-code, so this checklist is the record of what exists.
 
@@ -86,7 +88,9 @@ There is no infrastructure-as-code, so this checklist is the record of what exis
 Any S3-compatible service also works (for example Cloudflare R2 or MinIO): set
 `S3_ENDPOINT_URL` and the matching keys.
 
-## Queue setup (AWS SQS, done by hand in the console)
+## Queue setup (AWS SQS, managed by Terraform)
+
+> Defined in [`infra/`](../../infra/README.md). The steps below are reference for what it creates.
 
 S3 sends an event to a queue for every new object under `uploads/`, and the worker reads
 the queue. Create these in the same region as the bucket, one set per environment
