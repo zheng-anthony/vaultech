@@ -1,3 +1,4 @@
+import logging
 import os
 from datetime import datetime, timezone
 from functools import lru_cache
@@ -16,6 +17,7 @@ from handlers.auth import CurrentUser
 from responses import error_response, json_response
 
 router = APIRouter()
+logger = logging.getLogger(__name__)
 
 MAX_UPLOAD_BYTES = 10 * 1024 * 1024
 UPLOAD_EXPIRY_SECONDS = 300
@@ -85,8 +87,10 @@ def list_files(user_id: CurrentUser, continuationToken: str | None = Query(defau
     except ClientError as error:
         if error.response.get("Error", {}).get("Code") in {"InvalidArgument", "InvalidToken"}:
             return error_response(400, "Invalid continuation token.")
+        logger.exception("Listing documents failed")
         return error_response(503, "Unable to list documents. Please try again.")
     except BotoCoreError:
+        logger.exception("Listing documents failed")
         return error_response(503, "Unable to list documents. Please try again.")
 
     return json_response(200, {
@@ -123,6 +127,7 @@ def presign_upload(request: UploadRequest, user_id: CurrentUser):
             HttpMethod="PUT",
         )
     except (BotoCoreError, ClientError):
+        logger.exception("Signing the upload URL failed (check the AWS credentials and region)")
         return error_response(503, "Unable to prepare an upload. Please try again.")
 
     # Record the upload as pending only after signing succeeded, and return the URL
@@ -138,6 +143,7 @@ def presign_upload(request: UploadRequest, user_id: CurrentUser):
             "createdAt": datetime.now(timezone.utc),
         })
     except PyMongoError:
+        logger.exception("Saving the upload record failed (check MONGODB_URI and the Atlas IP allowlist)")
         return error_response(503, "Unable to prepare an upload. Please try again.")
 
     return json_response(200, {
@@ -155,6 +161,7 @@ def upload_status(user_id: CurrentUser, key: str = Query(min_length=1, max_lengt
         # Filtering on userId means one user can never read another user's status.
         record = get_files_collection().find_one({"key": key, "userId": user_id})
     except PyMongoError:
+        logger.exception("Reading the upload status failed")
         return error_response(503, "Unable to check the upload. Please try again.")
     if record is None:
         return error_response(404, "No upload found for that key.")
