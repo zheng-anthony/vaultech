@@ -16,7 +16,7 @@ resource "aws_iam_policy" "files_rw" {
     Statement = [
       {
         Effect   = "Allow"
-        Action   = ["s3:PutObject", "s3:GetObject", "s3:DeleteObject"]
+        Action   = ["s3:PutObject", "s3:GetObject"]
         Resource = "${aws_s3_bucket.files.arn}/uploads/*"
       },
       {
