@@ -97,3 +97,11 @@ Desktop.ini
 .agents/
 .codex/
 skills-lock.json
+
+# Terraform: state holds sensitive data and real values; never commit it.
+infra/**/.terraform/
+*.tfstate
+*.tfstate.*
+*.tfplan
+infra/**/terraform.tfvars
+generated.tf

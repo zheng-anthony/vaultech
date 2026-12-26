@@ -1,0 +1,2 @@
+aws_account_id         = "123456789012"
+upload_allowed_origins = ["https://your-site.example"]
