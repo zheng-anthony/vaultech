@@ -203,8 +203,17 @@ in `src/handlers/auth.py`.
    caller's own upload (404 for any other key). The web app polls it until the status is
    `uploaded` or `failed`.
 
-`GET /files/` lists up to 100 objects under the user's prefix, with
-`?continuationToken=` for the next page.
+`GET /files/` lists the user's objects newest first, 24 per page, with
+`?continuationToken=` for the next page (the token is the offset of the next page). Every
+request reads the whole prefix from S3 so it can sort by upload time. Each item has `key`, `filename`, `contentType`,
+`status`, `sizeBytes` and `lastModified`. The name, type and status come from MongoDB;
+`status` is `unknown` when a file has no record.
+
+`GET /files/content?key=...&disposition=inline|attachment` redirects (302) to a signed
+S3 URL that works for 60 seconds. `inline` shows the file in the browser and
+`attachment` downloads it under its original name. It returns 404 unless the caller owns
+the key and the upload is `uploaded`. A file in storage with no database record is listed with
+status `unknown` and can't be opened or downloaded.
 
 Errors always have the shape `{ "message": "..." }`. Presigned URLs work until they
 expire, so treat them as temporary credentials and don't log them.

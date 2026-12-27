@@ -49,6 +49,8 @@ def validation_error(request: Request, exc: RequestValidationError):
         message = "Enter the password."
     elif path.endswith("/status"):
         message = files.STATUS_MESSAGE
+    elif path.endswith("/content"):
+        message = files.CONTENT_MESSAGE
     else:
         message = files.PRESIGN_MESSAGE
     return error_response(400, message)

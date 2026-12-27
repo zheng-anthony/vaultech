@@ -2,12 +2,15 @@ import logging
 import os
 from datetime import datetime, timezone
 from functools import lru_cache
+from typing import Literal
+from urllib.parse import quote
 from uuid import uuid4
 
 import boto3
 from botocore.config import Config
 from botocore.exceptions import BotoCoreError, ClientError
 from fastapi import APIRouter, Query
+from fastapi.responses import RedirectResponse
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 from pymongo.errors import PyMongoError
 
@@ -21,10 +24,14 @@ logger = logging.getLogger(__name__)
 
 MAX_UPLOAD_BYTES = 10 * 1024 * 1024
 UPLOAD_EXPIRY_SECONDS = 300
+CONTENT_EXPIRY_SECONDS = 60
+PAGE_SIZE = 24
+MAX_OFFSET_DIGITS = 7
 DOCUMENT_TYPES = {".pdf": "application/pdf", ".txt": "text/plain"}
 
 PRESIGN_MESSAGE = "Provide a PDF or TXT filename, matching contentType, and sizeBytes between 1 and 10485760."
 STATUS_MESSAGE = "Provide the key of an uploaded document."
+CONTENT_MESSAGE = "Provide the key of an uploaded document and a disposition of inline or attachment."
 
 
 class UploadRequest(BaseModel):
@@ -68,42 +75,114 @@ def files_prefix(user_id: str):
     return f"uploads/{user_id}/"
 
 
+def serialize_file(item: dict, record: dict):
+    return {
+        "key": item["Key"],
+        "filename": record.get("filename") or item["Key"].rsplit("/", 1)[-1],
+        "contentType": record.get("contentType") or "application/octet-stream",
+        "status": record.get("status") or "unknown",
+        "sizeBytes": item["Size"],
+        "lastModified": item["LastModified"].isoformat(),
+    }
+
+
+def list_user_objects(bucket: str, user_id: str):
+    objects = []
+    params = {"Bucket": bucket, "Prefix": files_prefix(user_id)}
+    while True:
+        result = get_s3_client().list_objects_v2(**params)
+        objects.extend(result.get("Contents", []))
+        next_token = result.get("NextContinuationToken")
+        if not next_token:
+            return objects
+        params["ContinuationToken"] = next_token
+
+
+def parse_offset(token: str | None):
+    if token is None:
+        return 0
+    if not (token.isascii() and token.isdigit()) or len(token) > MAX_OFFSET_DIGITS:
+        return None
+    return int(token)
+
+
 @router.get("/")
 def list_files(user_id: CurrentUser, continuationToken: str | None = Query(default=None)):
     bucket = get_settings().files_bucket
     if not bucket:
         return error_response(503, "Upload storage is not configured.")
 
-    token = continuationToken
-    if token is not None and (not token or len(token) > 4096):
+    offset = parse_offset(continuationToken)
+    if offset is None:
         return error_response(400, "Invalid continuation token.")
 
-    params = {"Bucket": bucket, "Prefix": files_prefix(user_id), "MaxKeys": 100}
-    if token is not None:
-        params["ContinuationToken"] = token
-
     try:
-        result = get_s3_client().list_objects_v2(**params)
-    except ClientError as error:
-        if error.response.get("Error", {}).get("Code") in {"InvalidArgument", "InvalidToken"}:
-            return error_response(400, "Invalid continuation token.")
+        objects = list_user_objects(bucket, user_id)
+    except (ClientError, BotoCoreError):
         logger.exception("Listing documents failed")
         return error_response(503, "Unable to list documents. Please try again.")
-    except BotoCoreError:
-        logger.exception("Listing documents failed")
-        return error_response(503, "Unable to list documents. Please try again.")
+
+    objects.sort(key=lambda item: item["LastModified"], reverse=True)
+    items = objects[offset:offset + PAGE_SIZE]
+    next_offset = offset + PAGE_SIZE
+    records = {}
+    if items:
+        try:
+            found = get_files_collection().find(
+                {"userId": user_id, "key": {"$in": [item["Key"] for item in items]}},
+                {"key": 1, "filename": 1, "contentType": 1, "status": 1},
+            )
+            records = {record["key"]: record for record in found}
+        except PyMongoError:
+            logger.exception("Reading document names failed")
+            return error_response(503, "Unable to list documents. Please try again.")
 
     return json_response(200, {
-        "files": [
-            {
-                "key": item["Key"],
-                "sizeBytes": item["Size"],
-                "lastModified": item["LastModified"].isoformat(),
-            }
-            for item in result.get("Contents", [])
-        ],
-        "nextToken": result.get("NextContinuationToken"),
+        "files": [serialize_file(item, records.get(item["Key"], {})) for item in items],
+        "nextToken": str(next_offset) if next_offset < len(objects) else None,
     })
+
+
+@router.get("/content")
+def open_content(
+    user_id: CurrentUser,
+    key: str = Query(min_length=1, max_length=1024),
+    disposition: Literal["inline", "attachment"] = Query(),
+):
+    bucket = get_settings().files_bucket
+    if not bucket:
+        return error_response(503, "Upload storage is not configured.")
+
+    try:
+        record = get_files_collection().find_one({"key": key, "userId": user_id})
+    except PyMongoError:
+        logger.exception("Reading the document record failed")
+        return error_response(503, "Unable to open the document. Please try again.")
+    if record is None or record.get("status") != "uploaded":
+        return error_response(404, "No uploaded document found for that key.")
+
+    filename = record.get("filename") or key.rsplit("/", 1)[-1]
+    content_type = record.get("contentType") or "application/octet-stream"
+    if content_type == "text/plain":
+        content_type = "text/plain; charset=utf-8"
+
+    try:
+        url = get_s3_client().generate_presigned_url(
+            "get_object",
+            Params={
+                "Bucket": bucket,
+                "Key": key,
+                "ResponseContentType": content_type,
+                "ResponseContentDisposition": f"{disposition}; filename*=UTF-8''{quote(filename, safe='')}",
+            },
+            ExpiresIn=CONTENT_EXPIRY_SECONDS,
+            HttpMethod="GET",
+        )
+    except (BotoCoreError, ClientError):
+        logger.exception("Signing the download URL failed")
+        return error_response(503, "Unable to open the document. Please try again.")
+
+    return RedirectResponse(url, status_code=302, headers={"Cache-Control": "no-store"})
 
 
 @router.post("/presign")
