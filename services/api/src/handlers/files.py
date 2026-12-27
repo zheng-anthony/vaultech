@@ -158,7 +158,7 @@ def open_content(
     except PyMongoError:
         logger.exception("Reading the document record failed")
         return error_response(503, "Unable to open the document. Please try again.")
-    if record is None or record.get("status") != "uploaded":
+    if record is None or record.get("status") not in ("uploaded", "processed"):
         return error_response(404, "No uploaded document found for that key.")
 
     filename = record.get("filename") or key.rsplit("/", 1)[-1]
@@ -235,7 +235,7 @@ def presign_upload(request: UploadRequest, user_id: CurrentUser):
 
 @router.get("/status")
 def upload_status(user_id: CurrentUser, key: str = Query(min_length=1, max_length=1024)):
-    """Report where an upload is. The queue worker moves it from pending to uploaded."""
+    """Report where an upload is. The queue worker moves it from pending to uploaded, then to processed or failed."""
     try:
         # Filtering on userId means one user can never read another user's status.
         record = get_files_collection().find_one({"key": key, "userId": user_id})
@@ -248,4 +248,6 @@ def upload_status(user_id: CurrentUser, key: str = Query(min_length=1, max_lengt
     body = {"key": key, "status": record.get("status")}
     if record.get("failedReason"):
         body["failedReason"] = record["failedReason"]
+    if record.get("wordCount") is not None:
+        body["wordCount"] = record["wordCount"]
     return json_response(200, body)

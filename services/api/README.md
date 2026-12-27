@@ -13,7 +13,8 @@ uv sync
 uv run uvicorn main:app --app-dir src --reload --port 3001
 ```
 
-Uploads are marked `uploaded` by a queue worker. Either:
+Uploads are marked `uploaded` by a queue worker, which then extracts the text and marks
+them `processed`. Either:
 
 - set `RUN_WORKER=true` in `.env`, and the API starts the worker as a background thread
   (one command, and the setup used on the free Render web service), or
@@ -196,10 +197,14 @@ in `src/handlers/auth.py`.
    Content-Length and Content-Type are signed.
 3. S3 sends an event to the queue, and the worker (`src/worker.py`) marks the record
    `uploaded`. If the object's size differs from the declared size, the record becomes
-   `failed` with a `failedReason`. Events can arrive twice, so every change is a
+   `failed` with a `failedReason`. The worker then downloads the file and extracts its text
+   (TXT as UTF-8, PDF with `pypdf`, up to 200 pages and 1,000,000 characters). The text goes
+   into the `file_text` collection and the record becomes `processed` with `wordCount` and
+   `textPreview`. Encrypted, damaged or too-long PDFs become `failed` with a readable
+   `failedReason`. Events can arrive twice, so every change is a
    conditional update, and a repeat does nothing. A message that keeps failing moves to
    the dead-letter queue after 5 tries.
-4. `GET /files/status?key=...` returns `{ "key", "status", "failedReason"? }` for the
+4. `GET /files/status?key=...` returns `{ "key", "status", "failedReason"?, "wordCount"? }` for the
    caller's own upload (404 for any other key). The web app polls it until the status is
    `uploaded` or `failed`.
 

@@ -311,6 +311,12 @@ class StatusTests(ApiTestCase):
     def status(self, key=KEY):
         return self.client.get("/files/status", params={"key": key})
 
+    def test_processed_status_includes_the_word_count(self):
+        self.files.find_one.return_value = {"key": self.KEY, "userId": "alice", "status": "processed", "wordCount": 0}
+        self.assertEqual(
+            self.status().json(), {"key": self.KEY, "status": "processed", "wordCount": 0},
+        )
+
     def test_reports_the_status_of_the_users_own_upload(self):
         self.files.find_one.return_value = {"key": self.KEY, "userId": "alice", "status": "uploaded"}
         response = self.status()
@@ -390,6 +396,17 @@ class ContentTests(ApiTestCase):
         self.assertEqual(self.open("uploads/bob/123").status_code, 404)
         self.files.find_one.return_value = {"status": "pending"}
         self.assertEqual(self.open().status_code, 404)
+        self.s3.generate_presigned_url.assert_not_called()
+
+    def test_processed_documents_open_like_uploaded_ones(self):
+        self.files.find_one.return_value["status"] = "processed"
+        self.assertEqual(self.open().status_code, 302)
+
+    def test_pending_and_failed_documents_are_not_found(self):
+        for status in ("pending", "failed"):
+            with self.subTest(status=status):
+                self.files.find_one.return_value["status"] = status
+                self.assertEqual(self.open().status_code, 404)
         self.s3.generate_presigned_url.assert_not_called()
 
     def test_bad_requests_are_rejected_before_any_lookup(self):

@@ -10,6 +10,7 @@ dependencies = [
     "pydantic>=2.13.4",
     "pydantic-settings>=2.16.4",
     "pymongo>=4.20.2",
+    "pypdf>=7.4.2",
     "uvicorn[standard]>=0.56.0",
 ]
 

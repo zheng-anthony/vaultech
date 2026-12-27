@@ -8,17 +8,30 @@ Every change is a conditional update, so handling the same event twice is harmle
 import json
 import logging
 from datetime import datetime, timezone
+from io import BytesIO
 from urllib.parse import unquote_plus
 
-from db import get_files_collection
+from pypdf import PdfReader
+
+from config import get_settings
+from db import get_file_text_collection, get_files_collection
+from handlers.files import get_s3_client
 
 logger = logging.getLogger(__name__)
 
 UPLOAD_PREFIX = "uploads/"
+MAX_PDF_PAGES = 200
+MAX_TEXT_CHARACTERS = 1_000_000
+PREVIEW_CHARACTERS = 300
+PDF_CONTENT_TYPE = "application/pdf"
 
 
 class RetryableError(Exception):
     """Something that may fix itself, such as an event arriving before its record."""
+
+
+class PermanentError(Exception):
+    pass
 
 
 def parse_event(body: str) -> list[tuple[str, int | None]]:
@@ -79,7 +92,92 @@ def mark_uploaded(key: str, size: int | None) -> None:
         logger.info("Marked %s uploaded", key)
 
 
+def extract_pdf_text(data: bytes) -> str:
+    if not data.startswith(b"%PDF-"):
+        raise PermanentError("This file is not a valid PDF.")
+    try:
+        reader = PdfReader(BytesIO(data))
+        if reader.is_encrypted:
+            raise PermanentError("This PDF is encrypted, so its text cannot be read.")
+        if len(reader.pages) > MAX_PDF_PAGES:
+            raise PermanentError(f"This PDF has more than {MAX_PDF_PAGES} pages.")
+        parts = []
+        length = 0
+        for page in reader.pages:
+            page_text = page.extract_text() or ""
+            parts.append(page_text)
+            length += len(page_text)
+            if length > MAX_TEXT_CHARACTERS:
+                break
+    except PermanentError:
+        raise
+    except Exception as error:
+        logger.exception("Reading a PDF failed")
+        raise PermanentError("This PDF is damaged and its text could not be read.") from error
+    return "\n".join(parts)
+
+
+def extract_text_from_bytes(data: bytes, content_type: str) -> str:
+    if content_type == PDF_CONTENT_TYPE:
+        return extract_pdf_text(data)
+    return data.decode("utf-8", errors="replace")
+
+
+def download_object(key: str) -> bytes:
+    bucket = get_settings().files_bucket
+    if not bucket:
+        raise RetryableError("Upload storage is not configured.")
+    return get_s3_client().get_object(Bucket=bucket, Key=key)["Body"].read()
+
+
+def extract_text(key: str) -> None:
+    files = get_files_collection()
+    record = files.find_one({"key": key})
+    if record is None or record.get("status") != "uploaded":
+        return
+
+    try:
+        text = extract_text_from_bytes(download_object(key), record.get("contentType", ""))
+    except PermanentError as error:
+        files.update_one(
+            {"key": key, "status": "uploaded"},
+            {"$set": {"status": "failed", "failedReason": str(error)}},
+        )
+        logger.warning("Could not extract text from %s: %s", key, error)
+        return
+
+    word_count = len(text.split())
+    truncated = len(text) > MAX_TEXT_CHARACTERS
+    if truncated:
+        text = text[:MAX_TEXT_CHARACTERS]
+    now = datetime.now(timezone.utc)
+
+    get_file_text_collection().update_one(
+        {"key": key},
+        {"$set": {
+            "key": key,
+            "userId": record.get("userId"),
+            "text": text,
+            "wordCount": word_count,
+            "truncated": truncated,
+            "extractedAt": now,
+        }},
+        upsert=True,
+    )
+    files.update_one(
+        {"key": key, "status": "uploaded"},
+        {"$set": {
+            "status": "processed",
+            "wordCount": word_count,
+            "textPreview": text[:PREVIEW_CHARACTERS],
+            "processedAt": now,
+        }},
+    )
+    logger.info("Processed %s (%d words)", key, word_count)
+
+
 def handle_message(body: str) -> None:
     """Process one SQS message body. Raises if the message should be retried."""
     for key, size in parse_event(body):
         mark_uploaded(key, size)
+        extract_text(key)

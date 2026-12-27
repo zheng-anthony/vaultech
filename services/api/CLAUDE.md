@@ -9,7 +9,8 @@ them here.
   `RUN_WORKER=true`), routers mounted at `/auth` and `/files`.
 - `src/handlers/`: route handlers (`auth.py`, `files.py`).
 - `src/config.py`: pydantic-settings; `src/db.py`: MongoDB; `src/responses.py`: error shape.
-- `src/worker.py` + `src/processing.py`: read upload events from SQS and mark files `uploaded`.
+- `src/worker.py` + `src/processing.py`: read upload events from SQS, mark files `uploaded`, then extract text from
+  TXT/PDF files into the `file_text` collection and mark them `processed` (or `failed`).
 - Upload flow: presign (insert `pending` record, return signed PUT URL) -> browser PUTs to
   storage -> queue event or `POST /files/confirm` -> record becomes `uploaded`.
 

@@ -18,6 +18,7 @@ type SortDirection = "asc" | "desc";
 
 const STATUS_LABELS: Record<string, string> = {
   uploaded: "Ready",
+  processed: "Ready",
   pending: "Processing",
   failed: "Failed",
 };
@@ -25,7 +26,7 @@ const STATUS_LABELS: Record<string, string> = {
 function StatusIcon({ status }: { status: string }) {
   const label = statusLabel(status);
   const icon =
-    status === "uploaded" ? <CheckCircleIcon className="h-5 w-5 text-ok" />
+    (status === "uploaded" || status === "processed") ? <CheckCircleIcon className="h-5 w-5 text-ok" />
     : status === "pending" ? <SpinnerIcon className="h-5 w-5 animate-spin text-muted motion-reduce:animate-none" />
     : status === "failed" ? <AlertIcon className="h-5 w-5 text-danger" />
     : <InfoIcon className="h-5 w-5 text-muted" />;
@@ -188,7 +189,7 @@ export function FilesResponse({ files, view, now, nextToken, error, isLoading, o
             </thead>
             <tbody>
               {visibleFiles.map((file) => {
-                const ready = file.status === "uploaded";
+                const ready = file.status === "uploaded" || file.status === "processed";
                 return (
                   <tr
                     key={file.key}

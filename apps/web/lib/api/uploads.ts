@@ -61,7 +61,7 @@ function sleep(ms: number, signal?: AbortSignal): Promise<void> {
   });
 }
 
-// Resolves once the worker has marked the file uploaded. Rejects if processing
+// Resolves once the worker has marked the file uploaded or processed. Rejects if processing
 // failed, polling timed out, or the caller aborted (for example on unmount).
 async function waitForUploaded(key: string, signal?: AbortSignal): Promise<void> {
   const deadline = Date.now() + POLL_TIMEOUT_MS;
@@ -79,7 +79,7 @@ async function waitForUploaded(key: string, signal?: AbortSignal): Promise<void>
           : `Unable to check the upload (HTTP ${response.status}).`,
       );
     }
-    if (isRecord(data) && data.status === "uploaded") return;
+    if (isRecord(data) && (data.status === "uploaded" || data.status === "processed")) return;
     if (isRecord(data) && data.status === "failed") {
       throw new Error(
         typeof data.failedReason === "string" ? data.failedReason : "The upload could not be processed.",
