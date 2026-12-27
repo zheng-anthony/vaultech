@@ -93,7 +93,10 @@ Desktop.ini
 !.vscode/tasks.json
 !.vscode/launch.json
 
-# Coding-agent skills and config
+# Coding-agent config. Shared config in .claude/ is committed; only personal overrides
+# are ignored. Claude Code reads skills and agents from .claude/, not .agents/.
+.claude/settings.local.json
+CLAUDE.local.md
 .agents/
 .codex/
 skills-lock.json
