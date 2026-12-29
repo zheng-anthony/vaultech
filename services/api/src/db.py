@@ -7,6 +7,7 @@ from config import get_settings
 _client = None
 _indexes_ready = False
 _text_indexes_ready = False
+_users_indexes_ready = False
 
 
 def get_client():
@@ -41,3 +42,12 @@ def get_file_text_collection():
         file_text.create_index([("userId", ASCENDING), ("text", "text")], name="text_search")
         _text_indexes_ready = True
     return file_text
+
+
+def get_users_collection():
+    global _users_indexes_ready
+    users = get_db()["users"]
+    if not _users_indexes_ready:
+        users.create_index("googleSub", unique=True, name="google_sub_unique")
+        _users_indexes_ready = True
+    return users

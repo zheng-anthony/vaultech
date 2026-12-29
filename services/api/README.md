@@ -171,21 +171,27 @@ compromise, not the ideal layout:
 | `SQS_WAIT_SECONDS` | Long-poll wait per receive call (default 20) |
 | `MONGODB_URI` | MongoDB connection string |
 | `MONGODB_DB` | Database name (default `vaultech`) |
-| `APP_PASSWORD` | Shared password for the whole app. Unset means no password screen. |
-| `DEFAULT_USER_ID` | The single user everyone acts as (default `owner`). Old name: `DEV_USER_ID`. |
+| `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET` | The Google OAuth client used for sign-in |
+| `SESSION_SECRET` | Long random value that signs the session cookie. Changing it signs everyone out. |
+| `PUBLIC_BASE_URL` | Origin of the web app (default `http://localhost:3000`). Google sends users back here. |
 
 ## Access
 
-There are no user accounts. Everyone acts as one user, `DEFAULT_USER_ID`, so every
-key and query is scoped to that user.
+Users sign in with Google. `GET /auth/google/login` sends the browser to Google, and
+Google returns it to `GET /auth/google/callback` with a one-time code. The API swaps the
+code for a signed ID token (using the client secret), saves the user in the `users`
+collection keyed on Google's `sub`, and sets a signed, expiring, HTTP-only cookie that
+holds the user's random UUID. That UUID is the `userId` on every record and in every
+storage key, and every `/files` route requires the cookie (401 otherwise).
 
-If `APP_PASSWORD` is set, `POST /auth/login` with `{ "password": "..." }` sets a
-signed, expiring, HTTP-only cookie, and every `/files` route requires it (401
-otherwise). `GET /auth/session` reports whether the cookie is valid, and
-`POST /auth/logout` clears it. Set `APP_PASSWORD` to a long random value wherever the
-API is reachable from the internet. Leave it unset locally and the gate is off.
-Changing the password signs everyone out. Real accounts would replace `current_user()`
-in `src/handlers/auth.py`.
+`GET /auth/me` returns the signed-in user's name, email and picture, and
+`POST /auth/logout` clears the cookie. The redirect URI registered in Google Cloud must be
+`PUBLIC_BASE_URL/auth/google/callback`: the web app proxies `/auth/*` to the API, so the
+cookie stays on the web origin.
+
+Files saved before accounts existed belong to the user `owner`. After signing in once, run
+`uv run python scripts/claim_owner_files.py you@gmail.com --dry-run` to count them, then
+without `--dry-run` to move them to your account.
 
 ## Upload flow
 

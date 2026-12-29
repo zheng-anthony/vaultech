@@ -107,7 +107,7 @@ Run commands from `apps/web/`:
   relevant interactions. Add behavior-focused tests when the complexity warrants
   them; there is currently no test script. Documentation-only edits need no build.
 
-The Python API runs separately via SAM on port 3001; see
+The Python API runs separately (uvicorn) on port 3001; see
 `../../services/api/README.md`. Configure API endpoints through environment
 settings when implementing integration rather than hardcoding deployment URLs.
 

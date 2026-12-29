@@ -15,15 +15,16 @@ from pymongo.errors import PyMongoError
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 from config import Settings
-from handlers import files
+from handlers import auth, files
 from main import app
 
+SECRET = "test-secret"
 VALID = {"filename": "report.pdf", "contentType": "application/pdf", "sizeBytes": 2048}
 
 
 class ApiTestCase(unittest.TestCase):
     def setUp(self):
-        self.settings = Settings(_env_file=None, files_bucket="test-bucket", default_user_id="alice")
+        self.settings = Settings(_env_file=None, files_bucket="test-bucket", session_secret=SECRET)
         for target in ("handlers.files.get_settings", "handlers.auth.get_settings"):
             settings_patch = patch(target, return_value=self.settings)
             settings_patch.start()
@@ -41,23 +42,32 @@ class ApiTestCase(unittest.TestCase):
         self.addCleanup(files_patch.stop)
 
         self.client = TestClient(app)
+        self.sign_in("alice")
+
+    def sign_in(self, user_id):
+        self.client.cookies.clear()
+        self.client.cookies.set(auth.SESSION_COOKIE, auth.make_token(SECRET, user_id))
 
     def presign(self, body=None):
         return self.client.post("/files/presign", json=VALID if body is None else body)
 
 
 class IdentityTests(ApiTestCase):
-    def test_requests_run_as_the_default_user(self):
+    def test_requests_run_as_the_signed_in_user(self):
         self.presign()
         self.assertEqual(self.files.insert_one.call_args.args[0]["userId"], "alice")
 
-    def test_default_user_ids_with_path_characters_are_rejected(self):
-        for user_id in ["alice/bob", "../bob", "", "a" * 129]:
-            with self.subTest(user_id=user_id):
-                self.settings.default_user_id = user_id
-                response = self.presign()
-                self.assertEqual(response.status_code, 503)
-                self.assertIn("message", response.json())
+    def test_another_user_is_scoped_to_their_own_records(self):
+        self.sign_in("bob")
+        self.files.find_one.return_value = None
+        self.client.get("/files/status", params={"key": "uploads/alice/123"})
+        self.assertEqual(self.files.find_one.call_args.args[0], {"key": "uploads/alice/123", "userId": "bob"})
+
+    def test_requests_without_a_valid_cookie_are_rejected(self):
+        self.client.cookies.clear()
+        self.assertEqual(self.presign().status_code, 401)
+        self.client.cookies.set(auth.SESSION_COOKIE, "alice.9999999999.forged")
+        self.assertEqual(self.presign().status_code, 401)
         self.s3.generate_presigned_url.assert_not_called()
         self.files.insert_one.assert_not_called()
 
@@ -296,7 +306,7 @@ class ListTests(ApiTestCase):
         self.assertEqual(self.client.get("/files/").status_code, 503)
 
     def test_anonymous_listing_never_touches_the_database(self):
-        self.settings.app_password = "pw"
+        self.client.cookies.clear()
         self.assertEqual(self.client.get("/files/").status_code, 401)
         self.files.find.assert_not_called()
 
@@ -565,7 +575,7 @@ class SearchTests(ApiTestCase):
         self.assertEqual(self.search().status_code, 503)
 
     def test_anonymous_search_never_touches_the_database(self):
-        self.settings.app_password = "pw"
+        self.client.cookies.clear()
         self.assertEqual(self.search().status_code, 401)
         self.file_text.find.assert_not_called()
 
