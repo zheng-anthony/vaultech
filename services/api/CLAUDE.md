@@ -16,8 +16,8 @@ them here.
 
 ## Conventions
 
-- Everything is one user (`DEFAULT_USER_ID`); there are no accounts. Optional shared
-  `APP_PASSWORD` gates the API with a signed cookie. Do not build per-user auth unasked.
+- Users sign in with Google. `current_user()` in `handlers/auth.py` reads the signed session
+  cookie and returns the user's UUID; take `userId` only from it, never from the request.
 - Worker updates must stay idempotent (the queue can redeliver).
 - Return errors through `responses.error_response`; log the exception before a 503.
 - Settings are read at startup: restart uvicorn after `.env` changes.

@@ -4,6 +4,7 @@ import type { ComponentProps } from "react";
 import { FILE_VIEWS } from "@/lib/file-views";
 import type { FileView, ViewCount } from "@/lib/file-views";
 import { Wordmark } from "@/components/wordmark";
+import { AccountChip } from "./account-chip";
 import { DocumentUpload } from "./document-upload";
 import { VIEW_ICONS } from "./view-icons";
 
@@ -47,6 +48,7 @@ export function Sidebar({ view, counts, onViewChange, upload }: SidebarProps) {
           })}
         </ul>
       </nav>
+      <AccountChip />
     </div>
   );
 }

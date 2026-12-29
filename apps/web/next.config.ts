@@ -12,8 +12,10 @@ const nextConfig: NextConfig = {
       { source: "/files/content", destination: `${apiBaseUrl}/files/content` },
       { source: "/files/search", destination: `${apiBaseUrl}/files/search` },
       { source: "/files/status", destination: `${apiBaseUrl}/files/status` },
-      { source: "/auth/session", destination: `${apiBaseUrl}/auth/session` },
-      { source: "/auth/login", destination: `${apiBaseUrl}/auth/login` },
+      { source: "/auth/google/login", destination: `${apiBaseUrl}/auth/google/login` },
+      { source: "/auth/google/callback", destination: `${apiBaseUrl}/auth/google/callback` },
+      { source: "/auth/me", destination: `${apiBaseUrl}/auth/me` },
+      { source: "/auth/logout", destination: `${apiBaseUrl}/auth/logout` },
     ];
   },
 };

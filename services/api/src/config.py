@@ -1,7 +1,6 @@
 from functools import lru_cache
 from pathlib import Path
 
-from pydantic import AliasChoices, Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 # services/api/.env, regardless of the directory uvicorn is started from.
@@ -31,11 +30,10 @@ class Settings(BaseSettings):
     sqs_wait_seconds: int = 20
     mongodb_uri: str = ""
     mongodb_db: str = "vaultech"
-    # One shared password for the whole app. Leave unset to turn the password gate off.
-    app_password: str | None = None
-    # Everyone who gets in is this one user, until real accounts exist.
-    # DEV_USER_ID is the old name for this setting.
-    default_user_id: str = Field(default="owner", validation_alias=AliasChoices("DEFAULT_USER_ID", "DEV_USER_ID"))
+    google_client_id: str = ""
+    google_client_secret: str = ""
+    session_secret: str = ""
+    public_base_url: str = "http://localhost:3000"
 
 
 @lru_cache(maxsize=1)
