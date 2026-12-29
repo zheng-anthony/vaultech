@@ -6,6 +6,7 @@ from config import get_settings
 # connection pool, so it should not be opened and closed per call.
 _client = None
 _indexes_ready = False
+_text_indexes_ready = False
 
 
 def get_client():
@@ -30,3 +31,12 @@ def get_files_collection():
         files.create_index("key", unique=True, name="key_unique")
         _indexes_ready = True
     return files
+
+
+def get_file_text_collection():
+    global _text_indexes_ready
+    file_text = get_db()["file_text"]
+    if not _text_indexes_ready:
+        file_text.create_index("key", unique=True, name="key_unique")
+        _text_indexes_ready = True
+    return file_text

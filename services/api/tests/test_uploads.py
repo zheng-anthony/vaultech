@@ -1,11 +1,13 @@
+import base64
 import sys
 import unittest
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest.mock import Mock, patch
 from urllib.parse import parse_qs, urlparse
 
 import boto3
+from bson import ObjectId
 from botocore.config import Config
 from botocore.exceptions import ClientError, NoCredentialsError
 from fastapi.testclient import TestClient
@@ -178,131 +180,134 @@ class StorageClientTests(unittest.TestCase):
 
 
 class ListTests(ApiTestCase):
-    @staticmethod
-    def objects(count):
-        return [
-            {"Key": f"uploads/alice/{index}", "Size": 1, "LastModified": datetime(2026, 1, 1, 0, index, tzinfo=timezone.utc)}
-            for index in range(count)
-        ]
+    NOW = datetime(2026, 12, 28, 12, 0, tzinfo=timezone.utc)
 
-    def test_listing_uses_the_user_prefix_and_serializes_metadata(self):
-        self.s3.list_objects_v2.return_value = {"Contents": [{
-            "Key": "uploads/alice/123", "Size": 2048,
-            "LastModified": datetime(2026, 10, 11, tzinfo=timezone.utc),
-        }]}
-        self.files.find.return_value = [{
-            "key": "uploads/alice/123", "filename": "report.pdf", "contentType": "application/pdf",
+    def setUp(self):
+        super().setUp()
+        clock_patch = patch("handlers.files.utc_now", return_value=self.NOW)
+        clock_patch.start()
+        self.addCleanup(clock_patch.stop)
+        self.query = self.files.find.return_value.sort.return_value.limit
+
+    @staticmethod
+    def record(index, **overrides):
+        record = {
+            "_id": ObjectId(f"{index:024x}"),
+            "key": f"uploads/alice/{index}",
+            "filename": f"file-{index}.pdf",
+            "contentType": "application/pdf",
             "status": "uploaded",
-        }]
-        response = self.client.get(
-            "/files/", params={"prefix": "uploads/bob/"},
-        )
+            "sizeBytes": 2048,
+            "createdAt": datetime(2026, 12, 1, 0, 0, 0) + timedelta(minutes=index),
+        }
+        record.update(overrides)
+        return record
+
+    def rows(self, count):
+        return [self.record(index) for index in range(count, 0, -1)]
+
+    def test_serializes_a_record(self):
+        self.query.return_value = [self.record(
+            1, uploadedAt=datetime(2026, 12, 2, 3, 4, 5), status="processed",
+        )]
+        response = self.client.get("/files/")
         self.assertEqual(response.status_code, 200)
-        self.s3.list_objects_v2.assert_called_once_with(
-            Bucket="test-bucket", Prefix="uploads/alice/",
-        )
         self.assertEqual(response.json(), {
             "files": [{
-                "key": "uploads/alice/123", "filename": "report.pdf", "contentType": "application/pdf",
-                "status": "uploaded", "sizeBytes": 2048, "lastModified": "2026-10-11T00:00:00+00:00",
+                "key": "uploads/alice/1", "filename": "file-1.pdf", "contentType": "application/pdf",
+                "status": "processed", "sizeBytes": 2048, "lastModified": "2026-12-02T03:04:05+00:00",
             }],
             "nextToken": None,
         })
-        self.files.find.assert_called_once()
-        self.assertEqual(self.files.find.call_args.args[0], {"userId": "alice", "key": {"$in": ["uploads/alice/123"]}})
 
-    def test_files_without_a_record_fall_back_to_the_key_name(self):
-        self.s3.list_objects_v2.return_value = {"Contents": [{
-            "Key": "uploads/alice/abc", "Size": 1,
-            "LastModified": datetime(2026, 10, 11, tzinfo=timezone.utc),
-        }]}
-        self.files.find.return_value = []
+    def test_last_modified_falls_back_to_the_creation_time(self):
+        self.query.return_value = [self.record(1)]
         file = self.client.get("/files/").json()["files"][0]
-        self.assertEqual(file["filename"], "abc")
+        self.assertEqual(file["lastModified"], "2026-12-01T00:01:00+00:00")
+
+    def test_missing_names_and_types_fall_back(self):
+        self.query.return_value = [self.record(1, filename=None, contentType=None, status=None)]
+        file = self.client.get("/files/").json()["files"][0]
+        self.assertEqual(file["filename"], "1")
         self.assertEqual(file["contentType"], "application/octet-stream")
         self.assertEqual(file["status"], "unknown")
 
     def test_each_file_reports_its_own_status(self):
-        self.s3.list_objects_v2.return_value = {"Contents": [
-            {"Key": f"uploads/alice/{name}", "Size": 1, "LastModified": datetime(2026, 10, 11, tzinfo=timezone.utc)}
-            for name in ("done", "waiting", "broken")
-        ]}
-        self.files.find.return_value = [
-            {"key": "uploads/alice/done", "status": "uploaded"},
-            {"key": "uploads/alice/waiting", "status": "pending"},
-            {"key": "uploads/alice/broken", "status": "failed"},
-        ]
+        self.query.return_value = [self.record(index, status=status) for index, status in enumerate(("uploaded", "pending", "failed"), 1)]
         statuses = [file["status"] for file in self.client.get("/files/").json()["files"]]
         self.assertEqual(statuses, ["uploaded", "pending", "failed"])
 
-    def test_pages_hold_at_most_24_files(self):
+    def test_query_is_scoped_to_the_user_newest_first_and_hides_stale_pending(self):
+        self.query.return_value = []
+        self.client.get("/files/")
+        find_args = self.files.find.call_args.args
+        self.assertEqual(find_args[0], {"$and": [
+            {"userId": "alice", "createdAt": {"$type": "date"}},
+            {"$or": [
+                {"status": {"$ne": "pending"}},
+                {"createdAt": {"$gte": self.NOW - timedelta(seconds=files.STALE_PENDING_SECONDS)}},
+            ]},
+        ]})
+        self.files.find.return_value.sort.assert_called_once_with([("createdAt", -1), ("_id", -1)])
+        self.query.assert_called_once_with(files.PAGE_SIZE + 1)
         self.assertEqual(files.PAGE_SIZE, 24)
-        self.s3.list_objects_v2.return_value = {"Contents": self.objects(30)}
-        self.files.find.return_value = []
+
+    def test_a_full_page_with_more_behind_it_returns_a_token(self):
+        self.query.return_value = self.rows(25)
         body = self.client.get("/files/").json()
         self.assertEqual(len(body["files"]), 24)
-        self.assertEqual(body["nextToken"], "24")
+        self.assertIsNotNone(body["nextToken"])
+
+    def test_the_last_page_has_no_token(self):
+        self.query.return_value = self.rows(24)
+        body = self.client.get("/files/").json()
+        self.assertEqual(len(body["files"]), 24)
+        self.assertIsNone(body["nextToken"])
+
+    def test_the_token_resumes_after_the_last_row_of_the_previous_page(self):
+        self.query.return_value = self.rows(25)
+        token = self.client.get("/files/").json()["nextToken"]
+        last_returned = self.rows(25)[23]
+        self.query.return_value = []
+        self.client.get("/files/", params={"continuationToken": token})
+        cursor_condition = self.files.find.call_args.args[0]["$and"][2]
+        created = last_returned["createdAt"].replace(tzinfo=timezone.utc)
+        self.assertEqual(cursor_condition, {"$or": [
+            {"createdAt": {"$lt": created}},
+            {"createdAt": created, "_id": {"$lt": last_returned["_id"]}},
+        ]})
+
+    def test_invalid_page_tokens_are_rejected_before_any_query(self):
+        valid_id = "0" * 24
+        def token(text):
+            return base64.urlsafe_b64encode(text.encode()).decode()
+        for bad in (
+            "", "not base64!", "x" * 201, token("nope"), token(f"not-a-date|{valid_id}"),
+            token(f"2026-12-01T00:00:00|{valid_id}"), token("2026-12-01T00:00:00+00:00|zzz"),
+            token(f"2026-12-01T00:00:00+00:00|{valid_id}|extra"),
+        ):
+            with self.subTest(token=bad[:30]):
+                response = self.client.get("/files/", params={"continuationToken": bad})
+                self.assertEqual(response.status_code, 400)
+        self.files.find.assert_not_called()
 
     def test_database_failure_while_listing_is_reported(self):
-        self.s3.list_objects_v2.return_value = {"Contents": [{
-            "Key": "uploads/alice/abc", "Size": 1,
-            "LastModified": datetime(2026, 10, 11, tzinfo=timezone.utc),
-        }]}
-        self.files.find.side_effect = PyMongoError("down")
+        self.query.side_effect = PyMongoError("down")
         self.assertEqual(self.client.get("/files/").status_code, 503)
 
-    def test_anonymous_listing_never_contacts_storage(self):
+    def test_anonymous_listing_never_touches_the_database(self):
         self.settings.app_password = "pw"
         self.assertEqual(self.client.get("/files/").status_code, 401)
-        self.s3.list_objects_v2.assert_not_called()
+        self.files.find.assert_not_called()
 
-    def test_empty_bucket(self):
-        self.s3.list_objects_v2.return_value = {}
+    def test_no_files(self):
+        self.query.return_value = []
         self.assertEqual(self.client.get("/files/").json(), {"files": [], "nextToken": None})
 
-    def test_storage_failure_is_reported_instead_of_an_empty_list(self):
-        self.s3.list_objects_v2.side_effect = ClientError(
-            {"Error": {"Code": "AccessDenied", "Message": "Denied"}}, "ListObjectsV2",
-        )
-        self.assertEqual(self.client.get("/files/").status_code, 503)
-
-    def test_invalid_page_tokens_are_rejected(self):
-        for token in ("", "bad", "-1", "1.5", "12345678", "\u0663"):
-            with self.subTest(token=token):
-                response = self.client.get("/files/", params={"continuationToken": token})
-                self.assertEqual(response.status_code, 400)
+    def test_listing_does_not_read_storage(self):
+        self.query.return_value = self.rows(3)
+        self.client.get("/files/")
         self.s3.list_objects_v2.assert_not_called()
-
-    def test_newest_files_come_first(self):
-        self.s3.list_objects_v2.return_value = {"Contents": [
-            {"Key": "uploads/alice/old", "Size": 1, "LastModified": datetime(2026, 1, 1, tzinfo=timezone.utc)},
-            {"Key": "uploads/alice/new", "Size": 1, "LastModified": datetime(2026, 3, 1, tzinfo=timezone.utc)},
-            {"Key": "uploads/alice/mid", "Size": 1, "LastModified": datetime(2026, 2, 1, tzinfo=timezone.utc)},
-        ]}
-        self.files.find.return_value = []
-        keys = [file["key"] for file in self.client.get("/files/").json()["files"]]
-        self.assertEqual(keys, ["uploads/alice/new", "uploads/alice/mid", "uploads/alice/old"])
-
-    def test_the_token_continues_where_the_previous_page_ended(self):
-        self.s3.list_objects_v2.return_value = {"Contents": self.objects(30)}
-        self.files.find.return_value = []
-        first = self.client.get("/files/").json()
-        second = self.client.get("/files/", params={"continuationToken": first["nextToken"]}).json()
-        keys = [file["key"] for file in first["files"] + second["files"]]
-        self.assertEqual(len(keys), 30)
-        self.assertEqual(len(set(keys)), 30)
-        self.assertIsNone(second["nextToken"])
-
-    def test_storage_pages_are_all_read_before_sorting(self):
-        self.s3.list_objects_v2.side_effect = [
-            {"Contents": [{"Key": "uploads/alice/a", "Size": 1, "LastModified": datetime(2026, 1, 1, tzinfo=timezone.utc)}],
-             "NextContinuationToken": "more"},
-            {"Contents": [{"Key": "uploads/alice/b", "Size": 1, "LastModified": datetime(2026, 2, 1, tzinfo=timezone.utc)}]},
-        ]
-        self.files.find.return_value = []
-        keys = [file["key"] for file in self.client.get("/files/").json()["files"]]
-        self.assertEqual(keys, ["uploads/alice/b", "uploads/alice/a"])
-        self.assertEqual(self.s3.list_objects_v2.call_args.kwargs["ContinuationToken"], "more")
 
 
 class StatusTests(ApiTestCase):
@@ -310,6 +315,12 @@ class StatusTests(ApiTestCase):
 
     def status(self, key=KEY):
         return self.client.get("/files/status", params={"key": key})
+
+    def test_processed_status_includes_the_word_count(self):
+        self.files.find_one.return_value = {"key": self.KEY, "userId": "alice", "status": "processed", "wordCount": 0}
+        self.assertEqual(
+            self.status().json(), {"key": self.KEY, "status": "processed", "wordCount": 0},
+        )
 
     def test_reports_the_status_of_the_users_own_upload(self):
         self.files.find_one.return_value = {"key": self.KEY, "userId": "alice", "status": "uploaded"}
@@ -390,6 +401,17 @@ class ContentTests(ApiTestCase):
         self.assertEqual(self.open("uploads/bob/123").status_code, 404)
         self.files.find_one.return_value = {"status": "pending"}
         self.assertEqual(self.open().status_code, 404)
+        self.s3.generate_presigned_url.assert_not_called()
+
+    def test_processed_documents_open_like_uploaded_ones(self):
+        self.files.find_one.return_value["status"] = "processed"
+        self.assertEqual(self.open().status_code, 302)
+
+    def test_pending_and_failed_documents_are_not_found(self):
+        for status in ("pending", "failed"):
+            with self.subTest(status=status):
+                self.files.find_one.return_value["status"] = status
+                self.assertEqual(self.open().status_code, 404)
         self.s3.generate_presigned_url.assert_not_called()
 
     def test_bad_requests_are_rejected_before_any_lookup(self):
