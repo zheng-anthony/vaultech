@@ -1,6 +1,7 @@
+import base64
 import logging
 import os
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from functools import lru_cache
 from typing import Literal
 from urllib.parse import quote
@@ -9,9 +10,11 @@ from uuid import uuid4
 import boto3
 from botocore.config import Config
 from botocore.exceptions import BotoCoreError, ClientError
+from bson import ObjectId
 from fastapi import APIRouter, Query
 from fastapi.responses import RedirectResponse
 from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pymongo import DESCENDING
 from pymongo.errors import PyMongoError
 
 from config import get_settings
@@ -26,7 +29,9 @@ MAX_UPLOAD_BYTES = 10 * 1024 * 1024
 UPLOAD_EXPIRY_SECONDS = 300
 CONTENT_EXPIRY_SECONDS = 60
 PAGE_SIZE = 24
-MAX_OFFSET_DIGITS = 7
+STALE_PENDING_SECONDS = 3600
+MAX_TOKEN_LENGTH = 200
+LIST_FIELDS = {"key": 1, "filename": 1, "contentType": 1, "status": 1, "sizeBytes": 1, "createdAt": 1, "uploadedAt": 1}
 DOCUMENT_TYPES = {".pdf": "application/pdf", ".txt": "text/plain"}
 
 PRESIGN_MESSAGE = "Provide a PDF or TXT filename, matching contentType, and sizeBytes between 1 and 10485760."
@@ -75,71 +80,84 @@ def files_prefix(user_id: str):
     return f"uploads/{user_id}/"
 
 
-def serialize_file(item: dict, record: dict):
+def utc_now():
+    return datetime.now(timezone.utc)
+
+
+def as_utc(value: datetime):
+    if value.tzinfo is None:
+        return value.replace(tzinfo=timezone.utc)
+    return value.astimezone(timezone.utc)
+
+
+def serialize_file(record: dict):
     return {
-        "key": item["Key"],
-        "filename": record.get("filename") or item["Key"].rsplit("/", 1)[-1],
+        "key": record["key"],
+        "filename": record.get("filename") or record["key"].rsplit("/", 1)[-1],
         "contentType": record.get("contentType") or "application/octet-stream",
         "status": record.get("status") or "unknown",
-        "sizeBytes": item["Size"],
-        "lastModified": item["LastModified"].isoformat(),
+        "sizeBytes": record.get("sizeBytes") or 0,
+        "lastModified": as_utc(record.get("uploadedAt") or record["createdAt"]).isoformat(),
     }
 
 
-def list_user_objects(bucket: str, user_id: str):
-    objects = []
-    params = {"Bucket": bucket, "Prefix": files_prefix(user_id)}
-    while True:
-        result = get_s3_client().list_objects_v2(**params)
-        objects.extend(result.get("Contents", []))
-        next_token = result.get("NextContinuationToken")
-        if not next_token:
-            return objects
-        params["ContinuationToken"] = next_token
+def encode_cursor(record: dict):
+    raw = f"{as_utc(record['createdAt']).isoformat()}|{record['_id']}"
+    return base64.urlsafe_b64encode(raw.encode()).decode()
 
 
-def parse_offset(token: str | None):
-    if token is None:
-        return 0
-    if not (token.isascii() and token.isdigit()) or len(token) > MAX_OFFSET_DIGITS:
+def decode_cursor(token: str):
+    if not token or len(token) > MAX_TOKEN_LENGTH:
         return None
-    return int(token)
+    try:
+        raw = base64.b64decode(token.encode("ascii"), altchars=b"-_", validate=True).decode()
+        created_text, object_id = raw.split("|")
+        created = datetime.fromisoformat(created_text)
+    except ValueError:
+        return None
+    if created.tzinfo is None or not ObjectId.is_valid(object_id):
+        return None
+    return created, ObjectId(object_id)
+
+
+def list_filter(user_id: str, cursor):
+    stale_before = utc_now() - timedelta(seconds=STALE_PENDING_SECONDS)
+    conditions = [
+        {"userId": user_id, "createdAt": {"$type": "date"}},
+        {"$or": [{"status": {"$ne": "pending"}}, {"createdAt": {"$gte": stale_before}}]},
+    ]
+    if cursor is not None:
+        created, object_id = cursor
+        conditions.append({"$or": [
+            {"createdAt": {"$lt": created}},
+            {"createdAt": created, "_id": {"$lt": object_id}},
+        ]})
+    return {"$and": conditions}
 
 
 @router.get("/")
 def list_files(user_id: CurrentUser, continuationToken: str | None = Query(default=None)):
-    bucket = get_settings().files_bucket
-    if not bucket:
-        return error_response(503, "Upload storage is not configured.")
-
-    offset = parse_offset(continuationToken)
-    if offset is None:
-        return error_response(400, "Invalid continuation token.")
+    cursor = None
+    if continuationToken is not None:
+        cursor = decode_cursor(continuationToken)
+        if cursor is None:
+            return error_response(400, "Invalid continuation token.")
 
     try:
-        objects = list_user_objects(bucket, user_id)
-    except (ClientError, BotoCoreError):
+        rows = list(
+            get_files_collection()
+            .find(list_filter(user_id, cursor), LIST_FIELDS)
+            .sort([("createdAt", DESCENDING), ("_id", DESCENDING)])
+            .limit(PAGE_SIZE + 1)
+        )
+    except PyMongoError:
         logger.exception("Listing documents failed")
         return error_response(503, "Unable to list documents. Please try again.")
 
-    objects.sort(key=lambda item: item["LastModified"], reverse=True)
-    items = objects[offset:offset + PAGE_SIZE]
-    next_offset = offset + PAGE_SIZE
-    records = {}
-    if items:
-        try:
-            found = get_files_collection().find(
-                {"userId": user_id, "key": {"$in": [item["Key"] for item in items]}},
-                {"key": 1, "filename": 1, "contentType": 1, "status": 1},
-            )
-            records = {record["key"]: record for record in found}
-        except PyMongoError:
-            logger.exception("Reading document names failed")
-            return error_response(503, "Unable to list documents. Please try again.")
-
+    page = rows[:PAGE_SIZE]
     return json_response(200, {
-        "files": [serialize_file(item, records.get(item["Key"], {})) for item in items],
-        "nextToken": str(next_offset) if next_offset < len(objects) else None,
+        "files": [serialize_file(record) for record in page],
+        "nextToken": encode_cursor(page[-1]) if len(rows) > PAGE_SIZE else None,
     })
 
 
