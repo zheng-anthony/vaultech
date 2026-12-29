@@ -215,6 +215,14 @@ records without a `createdAt` are skipped. Each item has `key`, `filename`, `con
 `status`, `sizeBytes` and `lastModified` (when the upload finished, else when it started).
 Files in storage without a database record are not listed.
 
+`GET /files/search?q=...` searches the caller's `uploaded` and `processed` files by extracted
+text (MongoDB `$text`, whole words with stemming) and by filename (case-insensitive substring).
+`q` is trimmed and must be 2 to 100 characters, else 400. It returns at most 20 results,
+`{ "results": [{ ...file fields, "snippet", "matchedIn" }] }`: content matches first by
+relevance, then filename-only matches. `snippet` is a list of `{ "text", "match" }` segments
+(about 160 characters around the first match) or `null` for filename-only matches, and
+`matchedIn` is `["content"]`, `["filename"]` or both.
+
 `GET /files/content?key=...&disposition=inline|attachment` redirects (302) to a signed
 S3 URL that works for 60 seconds. `inline` shows the file in the browser and
 `attachment` downloads it under its original name. It returns 404 unless the caller owns

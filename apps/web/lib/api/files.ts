@@ -9,6 +9,15 @@ export type FileSummary = {
 
 export type FilesResponse = { files: FileSummary[]; nextToken: string | null };
 
+export type SnippetSegment = { text: string; match: boolean };
+
+export type SearchMatch = "content" | "filename";
+
+export type SearchResult = FileSummary & {
+  snippet: SnippetSegment[] | null;
+  matchedIn: SearchMatch[];
+};
+
 export type ContentDisposition = "inline" | "attachment";
 
 export function contentUrl(key: string, disposition: ContentDisposition): string {
@@ -71,4 +80,51 @@ export async function getFiles(continuationToken?: string): Promise<FilesRespons
   }
 
   return { files: data.files, nextToken: data.nextToken };
+}
+
+function isSnippetSegment(value: unknown): value is SnippetSegment {
+  return (
+    typeof value === "object" && value !== null &&
+    "text" in value && typeof value.text === "string" &&
+    "match" in value && typeof value.match === "boolean"
+  );
+}
+
+function isSearchResult(value: unknown): value is SearchResult {
+  return (
+    isFileSummary(value) &&
+    "snippet" in value &&
+    (value.snippet === null || (Array.isArray(value.snippet) && value.snippet.every(isSnippetSegment))) &&
+    "matchedIn" in value &&
+    Array.isArray(value.matchedIn) &&
+    value.matchedIn.every((place) => place === "content" || place === "filename")
+  );
+}
+
+export async function searchFiles(query: string, signal: AbortSignal): Promise<SearchResult[]> {
+  const response = await fetch(`/files/search?${new URLSearchParams({ q: query })}`, {
+    cache: "no-store",
+    signal,
+  });
+  const data: unknown = await response.json().catch(() => null);
+
+  if (!response.ok) {
+    throw new Error(
+      typeof data === "object" && data !== null && "message" in data && typeof data.message === "string"
+        ? data.message
+        : `Unable to search (HTTP ${response.status}). Please try again.`,
+    );
+  }
+
+  if (
+    typeof data !== "object" ||
+    data === null ||
+    !("results" in data) ||
+    !Array.isArray(data.results) ||
+    !data.results.every(isSearchResult)
+  ) {
+    throw new Error("The API returned an unexpected response.");
+  }
+
+  return data.results;
 }

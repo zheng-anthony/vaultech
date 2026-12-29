@@ -7,8 +7,9 @@ import { FILE_VIEWS, matchesView } from "@/lib/file-views";
 import type { FileView } from "@/lib/file-views";
 import { formatFileSize } from "@/lib/format-file-size";
 import { formatExactDate, formatRelativeDate } from "@/lib/format-relative-date";
-import { AlertIcon, CheckCircleIcon, DownloadIcon, ExternalLinkIcon, InfoIcon, RefreshIcon, SpinnerIcon } from "@/components/icons";
+import { DownloadIcon, ExternalLinkIcon, InfoIcon, RefreshIcon } from "@/components/icons";
 import { FileTypeTile } from "@/components/file-type-tile";
+import { StatusIcon } from "@/components/status-icon";
 import { outlineButtonClassName } from "@/components/ui/button-styles";
 import { FilePreview } from "./file-preview";
 import { VIEW_ICONS } from "./view-icons";
@@ -16,35 +17,10 @@ import { VIEW_ICONS } from "./view-icons";
 type SortKey = "name" | "size" | "date";
 type SortDirection = "asc" | "desc";
 
-const STATUS_LABELS: Record<string, string> = {
-  uploaded: "Ready",
-  processed: "Ready",
-  pending: "Processing",
-  failed: "Failed",
-};
-
-function StatusIcon({ status }: { status: string }) {
-  const label = statusLabel(status);
-  const icon =
-    (status === "uploaded" || status === "processed") ? <CheckCircleIcon className="h-5 w-5 text-ok" />
-    : status === "pending" ? <SpinnerIcon className="h-5 w-5 animate-spin text-muted motion-reduce:animate-none" />
-    : status === "failed" ? <AlertIcon className="h-5 w-5 text-danger" />
-    : <InfoIcon className="h-5 w-5 text-muted" />;
-  return (
-    <span role="img" aria-label={label} title={label} className="inline-flex">
-      {icon}
-    </span>
-  );
-}
-
 const rowActionClassName =
   "inline-flex h-8 w-8 items-center justify-center rounded-full text-muted hover:bg-ink/15 hover:text-ink focus-visible:text-ink focus-visible:outline-2 focus-visible:outline-link group-hover:text-ink";
 
 const PARTIAL_SORT_NOTE = "Sorted among the files loaded so far. Scroll to load older files.";
-
-function statusLabel(status: string): string {
-  return STATUS_LABELS[status] ?? "Unavailable";
-}
 
 function compareFiles(a: FileSummary, b: FileSummary, key: SortKey): number {
   if (key === "name") return a.filename.localeCompare(b.filename, undefined, { sensitivity: "base", numeric: true });
