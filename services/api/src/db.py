@@ -38,5 +38,6 @@ def get_file_text_collection():
     file_text = get_db()["file_text"]
     if not _text_indexes_ready:
         file_text.create_index("key", unique=True, name="key_unique")
+        file_text.create_index([("userId", ASCENDING), ("text", "text")], name="text_search")
         _text_indexes_ready = True
     return file_text

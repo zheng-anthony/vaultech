@@ -310,6 +310,266 @@ class ListTests(ApiTestCase):
         self.s3.list_objects_v2.assert_not_called()
 
 
+class SnippetTests(unittest.TestCase):
+    def test_words_ignore_operators_short_words_and_duplicates(self):
+        self.assertEqual(files.query_words('"Quarterly report" -draft a Report x'), ["quarterly", "report"])
+
+    def test_snippet_is_cut_around_the_first_match_with_ellipses(self):
+        text = "a" * 100 + " budget " + "b" * 300
+        segments = files.build_snippet(text, "BUDGET")
+        self.assertEqual(segments[1:2], [{"text": "budget", "match": True}])
+        joined = "".join(segment["text"] for segment in segments)
+        self.assertTrue(joined.startswith("…"))
+        self.assertTrue(joined.endswith("…"))
+        self.assertEqual(len(joined), files.SNIPPET_LENGTH + 2)
+        self.assertEqual(segments[0]["match"], False)
+
+    def test_every_query_word_is_marked_and_adjacent_matches_merge(self):
+        segments = files.build_snippet("see foobar and Baz here", "foo bar baz")
+        self.assertEqual(segments, [
+            {"text": "see ", "match": False},
+            {"text": "foobar", "match": True},
+            {"text": " and ", "match": False},
+            {"text": "Baz", "match": True},
+            {"text": " here", "match": False},
+        ])
+
+    def test_text_without_a_word_falls_back_to_the_start(self):
+        segments = files.build_snippet("x" * 300, "running")
+        self.assertEqual(segments, [{"text": "x" * files.SNIPPET_LENGTH + "…", "match": False}])
+
+    def test_short_text_without_a_word_has_no_ellipsis(self):
+        self.assertEqual(files.build_snippet("hello  world\n", "zzz"), [{"text": "hello world", "match": False}])
+
+    def test_regex_special_characters_in_the_query_are_literal(self):
+        segments = files.build_snippet("cost is (ab+cd)* total", '"(ab+cd)*"')
+        self.assertEqual([s["text"] for s in segments if s["match"]], ["ab", "cd"])
+        self.assertEqual(files.build_snippet("anything", "((("), [{"text": "anything", "match": False}])
+
+    def test_unicode_text_is_matched_case_insensitively(self):
+        segments = files.build_snippet("Le café ÉTÉ très bon", "été")
+        self.assertEqual([s["text"] for s in segments if s["match"]], ["ÉTÉ"])
+        self.assertEqual("".join(s["text"] for s in segments), "Le café ÉTÉ très bon")
+
+    def test_empty_text_has_no_snippet(self):
+        self.assertEqual(files.build_snippet("   ", "word"), [])
+
+
+class SearchTests(ApiTestCase):
+    def setUp(self):
+        super().setUp()
+        self.file_text = Mock()
+        text_patch = patch("handlers.files.get_file_text_collection", return_value=self.file_text)
+        text_patch.start()
+        self.addCleanup(text_patch.stop)
+        self.text_cursor = Mock()
+        self.text_query = self.text_cursor.sort.return_value.limit
+        self.text_query.return_value = []
+        self.file_text.find.side_effect = self.find_text
+        self.by_key = []
+        self.by_name = []
+        self.files.find.side_effect = self.find_files
+
+    def find_text(self, query, projection=None):
+        if "$text" in query:
+            return self.text_cursor
+        wanted = query["key"]["$in"]
+        return [hit for hit in self.text_query.return_value if hit["key"] in wanted]
+
+    def find_files(self, query, projection=None):
+        if "key" in query:
+            return list(self.by_key)
+        cursor = Mock()
+        cursor.sort.return_value.limit.return_value = list(self.by_name)
+        return cursor
+
+    @staticmethod
+    def record(index, **overrides):
+        record = {
+            "_id": ObjectId(f"{index:024x}"),
+            "key": f"uploads/alice/{index}",
+            "filename": f"file-{index}.pdf",
+            "contentType": "application/pdf",
+            "status": "processed",
+            "sizeBytes": 2048,
+            "createdAt": datetime(2026, 12, 1, 0, index, 0),
+        }
+        record.update(overrides)
+        return record
+
+    def search(self, q="budget"):
+        return self.client.get("/files/search", params={"q": q})
+
+    def test_invalid_queries_are_rejected_before_any_lookup(self):
+        for q in ("", "   ", "a", " a ", "x" * 101):
+            with self.subTest(q=q):
+                self.assertEqual(self.search(q).status_code, 400)
+        self.assertEqual(self.client.get("/files/search").status_code, 400)
+        self.file_text.find.assert_not_called()
+        self.files.find.assert_not_called()
+
+    def test_boundary_lengths_are_accepted(self):
+        self.assertEqual(self.search("ab").status_code, 200)
+        self.assertEqual(self.search("x" * 100).status_code, 200)
+        self.assertEqual(self.search("  ab  ").status_code, 200)
+        self.assertEqual(self.file_text.find.call_args.args[0]["$text"], {"$search": "ab"})
+
+    def test_content_results_follow_the_text_score_order(self):
+        self.text_query.return_value = [
+            {"key": "uploads/alice/2", "text": "the budget is final"},
+            {"key": "uploads/alice/1", "text": "a budget draft"},
+        ]
+        self.by_key = [self.record(1), self.record(2)]
+        results = self.search().json()["results"]
+        self.assertEqual([r["key"] for r in results], ["uploads/alice/2", "uploads/alice/1"])
+        self.assertEqual(results[0]["matchedIn"], ["content"])
+        self.assertIn({"text": "budget", "match": True}, results[0]["snippet"])
+        self.assertEqual(results[0]["filename"], "file-2.pdf")
+        self.text_cursor.sort.assert_called_once_with([("score", {"$meta": "textScore"})])
+        self.text_query.assert_called_once_with(files.CONTENT_CANDIDATE_LIMIT)
+        self.assertEqual(self.file_text.find.call_args_list[0].args[1], {"key": 1, "score": {"$meta": "textScore"}})
+
+    def test_filename_only_match_has_no_snippet_and_comes_after_content_matches(self):
+        self.text_query.return_value = [{"key": "uploads/alice/1", "text": "budget"}]
+        self.by_key = [self.record(1)]
+        self.by_name = [self.record(3, filename="budget.txt")]
+        results = self.search().json()["results"]
+        self.assertEqual([r["key"] for r in results], ["uploads/alice/1", "uploads/alice/3"])
+        self.assertIsNone(results[1]["snippet"])
+        self.assertEqual(results[1]["matchedIn"], ["filename"])
+
+    def test_a_file_matching_both_appears_once(self):
+        self.text_query.return_value = [{"key": "uploads/alice/1", "text": "the budget"}]
+        self.by_key = [self.record(1, filename="budget.pdf")]
+        self.by_name = [self.record(1, filename="budget.pdf")]
+        results = self.search().json()["results"]
+        self.assertEqual(len(results), 1)
+        self.assertEqual(results[0]["matchedIn"], ["content", "filename"])
+        self.assertIsNotNone(results[0]["snippet"])
+
+    def test_a_query_word_inside_a_longer_word_is_marked(self):
+        self.text_query.return_value = [{"key": "uploads/alice/1", "text": "we were jogging daily"}]
+        self.by_key = [self.record(1)]
+        snippet = self.search("jog").json()["results"][0]["snippet"]
+        self.assertEqual(snippet, [
+            {"text": "we were ", "match": False},
+            {"text": "jog", "match": True},
+            {"text": "ging daily", "match": False},
+        ])
+
+    def test_no_word_found_uses_the_start_of_the_text(self):
+        self.text_query.return_value = [{"key": "uploads/alice/1", "text": "running fast"}]
+        self.by_key = [self.record(1)]
+        snippet = self.search("-run walks").json()["results"][0]["snippet"]
+        self.assertEqual(snippet, [{"text": "running fast", "match": False}])
+
+    def test_every_query_is_scoped_to_the_user_and_searchable_statuses(self):
+        self.text_query.return_value = [{"key": "uploads/alice/1", "text": "budget"}]
+        self.by_key = [self.record(1)]
+        self.search("bud.get")
+        text_calls = self.file_text.find.call_args_list
+        self.assertEqual(len(text_calls), 2)
+        for call in text_calls:
+            self.assertEqual(call.args[0]["userId"], "alice")
+        self.assertEqual(text_calls[1].args[0]["key"], {"$in": ["uploads/alice/1"]})
+        self.assertEqual(text_calls[1].args[1], {"key": 1, "text": 1})
+        calls = self.files.find.call_args_list
+        self.assertEqual(len(calls), 2)
+        for call in calls:
+            self.assertEqual(call.args[0]["userId"], "alice")
+            self.assertEqual(call.args[0]["status"], {"$in": ["uploaded", "processed"]})
+            self.assertEqual(call.args[1], files.LIST_FIELDS)
+        self.assertEqual(calls[0].args[0]["key"], {"$in": ["uploads/alice/1"]})
+        self.assertEqual(calls[1].args[0]["filename"], {"$regex": r"bud\.get", "$options": "i"})
+
+    def test_content_hits_whose_file_is_not_searchable_are_dropped(self):
+        self.text_query.return_value = [
+            {"key": "uploads/alice/1", "text": "budget"},
+            {"key": "uploads/alice/2", "text": "budget"},
+        ]
+        self.by_key = [self.record(2)]
+        results = self.search().json()["results"]
+        self.assertEqual([r["key"] for r in results], ["uploads/alice/2"])
+
+    def test_no_matches(self):
+        self.assertEqual(self.search().json(), {"results": []})
+        self.assertEqual(self.files.find.call_count, 1)
+
+    def test_at_most_twenty_results(self):
+        self.text_query.return_value = [{"key": f"uploads/alice/{i}", "text": "budget"} for i in range(1, 21)]
+        self.by_key = [self.record(i) for i in range(1, 21)]
+        self.by_name = [self.record(i, filename="budget.pdf") for i in range(21, 41)]
+        results = self.search().json()["results"]
+        self.assertEqual(len(results), 20)
+        self.assertEqual(results[0]["key"], "uploads/alice/1")
+
+    def test_match_in_filename_is_decided_from_the_record_not_the_newest_filename_hits(self):
+        self.text_query.return_value = [{"key": "uploads/alice/1", "text": "the budget"}]
+        self.by_key = [self.record(1, filename="Old BUDGET.pdf")]
+        self.by_name = [self.record(i, filename="budget.txt") for i in range(2, 22)]
+        results = self.search("budget").json()["results"]
+        self.assertEqual(results[0]["key"], "uploads/alice/1")
+        self.assertEqual(results[0]["matchedIn"], ["content", "filename"])
+
+    def test_negation_only_query_skips_the_text_search_but_returns_filename_matches(self):
+        self.by_name = [self.record(3, filename="-foo notes.txt")]
+        response = self.search("-foo")
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual([r["key"] for r in response.json()["results"]], ["uploads/alice/3"])
+        self.assertEqual(response.json()["results"][0]["matchedIn"], ["filename"])
+        self.file_text.find.assert_not_called()
+
+    def test_operator_only_query_returns_an_empty_list(self):
+        response = self.search('"" -')
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json(), {"results": []})
+        self.file_text.find.assert_not_called()
+
+    def test_control_characters_are_rejected_before_any_lookup(self):
+        for q in ("bud\x00get", "bud\x01get", "bud\tget", "bud\x7fget"):
+            with self.subTest(q=q):
+                self.assertEqual(self.search(q).status_code, 400)
+        self.file_text.find.assert_not_called()
+        self.files.find.assert_not_called()
+
+    def test_pages_are_filled_past_non_searchable_candidates(self):
+        keys = [f"uploads/alice/{i}" for i in range(1, 26)]
+        self.text_query.return_value = [{"key": key, "text": "budget"} for key in keys]
+        missing = {f"uploads/alice/{i}" for i in (2, 4, 6, 8, 10, 12, 14, 16)}
+        self.by_key = [self.record(i) for i in range(1, 26) if f"uploads/alice/{i}" not in missing]
+        self.by_name = [self.record(40, filename="budget.txt"), self.record(41, filename="budget2.txt")]
+        results = self.search().json()["results"]
+        self.assertEqual(len(results), 19)
+        self.assertEqual(len([r for r in results if r["matchedIn"] == ["content"]]), 17)
+        self.assertEqual([r["key"] for r in results[:3]], keys[0:1] + [keys[2], keys[4]])
+        text_calls = self.file_text.find.call_args_list
+        self.assertEqual(len(text_calls), 2)
+        self.assertIn("$text", text_calls[0].args[0])
+        self.assertEqual(len(text_calls[1].args[0]["key"]["$in"]), 17)
+        self.assertEqual(len(self.files.find.call_args_list[0].args[0]["key"]["$in"]), 25)
+
+    def test_content_results_are_capped_after_dropping_non_searchable_candidates(self):
+        keys = [f"uploads/alice/{i}" for i in range(1, 31)]
+        self.text_query.return_value = [{"key": key, "text": "budget"} for key in keys]
+        self.by_key = [self.record(i) for i in range(2, 31)]
+        results = self.search().json()["results"]
+        self.assertEqual(len(results), 20)
+        self.assertEqual(results[0]["key"], "uploads/alice/2")
+        self.assertEqual(len(self.file_text.find.call_args_list[1].args[0]["key"]["$in"]), 20)
+
+    def test_database_failures_are_reported(self):
+        self.text_query.side_effect = PyMongoError("down")
+        self.assertEqual(self.search().status_code, 503)
+        self.text_query.side_effect = None
+        self.files.find.side_effect = PyMongoError("down")
+        self.assertEqual(self.search().status_code, 503)
+
+    def test_anonymous_search_never_touches_the_database(self):
+        self.settings.app_password = "pw"
+        self.assertEqual(self.search().status_code, 401)
+        self.file_text.find.assert_not_called()
+
+
 class StatusTests(ApiTestCase):
     KEY = "uploads/alice/123"
 

@@ -1,6 +1,7 @@
 import base64
 import logging
 import os
+import re
 from datetime import datetime, timedelta, timezone
 from functools import lru_cache
 from typing import Literal
@@ -18,7 +19,7 @@ from pymongo import DESCENDING
 from pymongo.errors import PyMongoError
 
 from config import get_settings
-from db import get_files_collection
+from db import get_file_text_collection, get_files_collection
 from handlers.auth import CurrentUser
 from responses import error_response, json_response
 
@@ -29,6 +30,13 @@ MAX_UPLOAD_BYTES = 10 * 1024 * 1024
 UPLOAD_EXPIRY_SECONDS = 300
 CONTENT_EXPIRY_SECONDS = 60
 PAGE_SIZE = 24
+SEARCH_LIMIT = 20
+CONTENT_CANDIDATE_LIMIT = 60
+MIN_QUERY_LENGTH = 2
+MAX_QUERY_LENGTH = 100
+SNIPPET_LENGTH = 160
+SNIPPET_LEAD = 40
+SEARCHABLE_STATUSES = ["uploaded", "processed"]
 STALE_PENDING_SECONDS = 3600
 MAX_TOKEN_LENGTH = 200
 LIST_FIELDS = {"key": 1, "filename": 1, "contentType": 1, "status": 1, "sizeBytes": 1, "createdAt": 1, "uploadedAt": 1}
@@ -36,6 +44,7 @@ DOCUMENT_TYPES = {".pdf": "application/pdf", ".txt": "text/plain"}
 
 PRESIGN_MESSAGE = "Provide a PDF or TXT filename, matching contentType, and sizeBytes between 1 and 10485760."
 STATUS_MESSAGE = "Provide the key of an uploaded document."
+SEARCH_MESSAGE = "Provide a search of 2 to 100 characters."
 CONTENT_MESSAGE = "Provide the key of an uploaded document and a disposition of inline or attachment."
 
 
@@ -159,6 +168,161 @@ def list_files(user_id: CurrentUser, continuationToken: str | None = Query(defau
         "files": [serialize_file(record) for record in page],
         "nextToken": encode_cursor(page[-1]) if len(rows) > PAGE_SIZE else None,
     })
+
+
+def query_words(query: str):
+    words = []
+    for token in query.split():
+        if token.startswith("-"):
+            continue
+        for word in re.findall(r"\w+", token):
+            if len(word) >= 2 and word.lower() not in words:
+                words.append(word.lower())
+    return words
+
+
+def merge_segments(segments: list[dict]):
+    merged = []
+    for segment in segments:
+        if segment["text"] == "":
+            continue
+        if merged and merged[-1]["match"] == segment["match"]:
+            merged[-1]["text"] += segment["text"]
+        else:
+            merged.append(dict(segment))
+    return merged
+
+
+def build_snippet(text: str, query: str):
+    flat = " ".join(text.split())
+    if not flat:
+        return []
+
+    words = sorted(query_words(query), key=len, reverse=True)
+    first = None
+    pattern = None
+    if words:
+        pattern = re.compile("|".join(re.escape(word) for word in words), re.IGNORECASE)
+        first = pattern.search(flat)
+
+    if first is None:
+        start = 0
+    else:
+        start = max(0, first.start() - SNIPPET_LEAD)
+    end = min(len(flat), start + SNIPPET_LENGTH)
+    window = flat[start:end]
+
+    segments = []
+    if first is None:
+        segments.append({"text": window, "match": False})
+    else:
+        cursor = 0
+        for found in pattern.finditer(window):
+            segments.append({"text": window[cursor:found.start()], "match": False})
+            segments.append({"text": found.group(), "match": True})
+            cursor = found.end()
+        segments.append({"text": window[cursor:], "match": False})
+
+    if start > 0:
+        segments.insert(0, {"text": "…", "match": False})
+    if end < len(flat):
+        segments.append({"text": "…", "match": False})
+    return merge_segments(segments)
+
+
+def has_control_character(value: str):
+    return any(ord(char) < 32 or ord(char) == 127 for char in value)
+
+
+def find_content_keys(user_id: str, query: str):
+    candidates = (
+        get_file_text_collection()
+        .find(
+            {"userId": user_id, "$text": {"$search": query}},
+            {"key": 1, "score": {"$meta": "textScore"}},
+        )
+        .sort([("score", {"$meta": "textScore"})])
+        .limit(CONTENT_CANDIDATE_LIMIT)
+    )
+    return [candidate["key"] for candidate in candidates]
+
+
+def find_searchable_records(user_id: str, keys: list[str]):
+    if not keys:
+        return {}
+    return {
+        record["key"]: record
+        for record in get_files_collection().find({
+            "userId": user_id,
+            "key": {"$in": keys},
+            "status": {"$in": SEARCHABLE_STATUSES},
+            "createdAt": {"$type": "date"},
+        }, LIST_FIELDS)
+    }
+
+
+def find_texts(user_id: str, keys: list[str]):
+    if not keys:
+        return {}
+    return {
+        row["key"]: row.get("text") or ""
+        for row in get_file_text_collection().find(
+            {"userId": user_id, "key": {"$in": keys}},
+            {"key": 1, "text": 1},
+        )
+    }
+
+
+def find_filename_records(user_id: str, query: str):
+    return list(
+        get_files_collection()
+        .find({
+            "userId": user_id,
+            "status": {"$in": SEARCHABLE_STATUSES},
+            "createdAt": {"$type": "date"},
+            "filename": {"$regex": re.escape(query), "$options": "i"},
+        }, LIST_FIELDS)
+        .sort([("createdAt", DESCENDING), ("_id", DESCENDING)])
+        .limit(SEARCH_LIMIT)
+    )
+
+
+@router.get("/search")
+def search_files(user_id: CurrentUser, q: str = Query(default="")):
+    query = q.strip()
+    if not MIN_QUERY_LENGTH <= len(query) <= MAX_QUERY_LENGTH or has_control_character(query):
+        return error_response(400, SEARCH_MESSAGE)
+
+    try:
+        content_records = []
+        texts = {}
+        if query_words(query):
+            candidate_keys = find_content_keys(user_id, query)
+            records = find_searchable_records(user_id, candidate_keys)
+            content_records = [records[key] for key in candidate_keys if key in records][:SEARCH_LIMIT]
+            texts = find_texts(user_id, [record["key"] for record in content_records])
+        name_records = find_filename_records(user_id, query)
+    except PyMongoError:
+        logger.exception("Searching documents failed")
+        return error_response(503, "Unable to search documents. Please try again.")
+
+    folded_query = query.casefold()
+    results = []
+    content_keys = set()
+    for record in content_records:
+        content_keys.add(record["key"])
+        file = serialize_file(record)
+        matches_filename = folded_query in file["filename"].casefold()
+        results.append({
+            **file,
+            "snippet": build_snippet(texts.get(record["key"], ""), query) or None,
+            "matchedIn": ["content", "filename"] if matches_filename else ["content"],
+        })
+    for record in name_records:
+        if record["key"] not in content_keys:
+            results.append({**serialize_file(record), "snippet": None, "matchedIn": ["filename"]})
+
+    return json_response(200, {"results": results[:SEARCH_LIMIT]})
 
 
 @router.get("/content")
