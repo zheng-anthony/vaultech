@@ -35,4 +35,4 @@ jobs:
       - name: Trigger Render deploy
         env:
           RENDER_DEPLOY_HOOK_URL: ${{ secrets.RENDER_DEPLOY_HOOK_URL }}
-        run: curl --fail --silent --show-error --get --data-urlencode "imgURL=${IMAGE}:${GITHUB_SHA}" "${RENDER_DEPLOY_HOOK_URL}"
+        run: curl --fail-with-body --silent --show-error --get --data-urlencode "imgURL=docker.io/${IMAGE}:${GITHUB_SHA}" "${RENDER_DEPLOY_HOOK_URL}"
