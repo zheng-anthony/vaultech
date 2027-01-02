@@ -238,6 +238,40 @@ status `unknown` and can't be opened or downloaded.
 Errors always have the shape `{ "message": "..." }`. Presigned URLs work until they
 expire, so treat them as temporary credentials and don't log them.
 
+## Deploy with Docker (Docker Hub and Render)
+
+`Dockerfile` packages the API and its locked dependencies. The image runs one process,
+uvicorn. With `RUN_WORKER=true` the worker runs as a thread inside it, so one container
+does both jobs. `.dockerignore` keeps `.env` out of the image: settings come from
+environment variables set in Render.
+
+Build and run it locally (the container listens on `PORT`, default 10000):
+
+```bash
+docker build -t vaultech-api .
+docker run --rm -p 3001:10000 --env-file .env vaultech-api
+```
+
+On every push to `main` that changes `services/api/`, `.github/workflows/deploy-api.yml`
+builds the image, pushes it to the public Docker Hub repository
+`antonez/vaultech-api-server` (tagged with the commit SHA and `latest`), then calls the
+Render deploy hook. Render pulls the image from Docker Hub and restarts the service.
+
+Setup that lives outside the repo:
+
+- Docker Hub: create the public repository `antonez/vaultech-api-server`, and an access
+  token with Read & Write permission (Account settings > Personal access tokens).
+- GitHub repository secrets: `DOCKERHUB_USERNAME`, `DOCKERHUB_TOKEN` (that token), and
+  `RENDER_DEPLOY_HOOK_URL` (the service's deploy hook URL from Render, Settings >
+  Deploy Hook).
+- Render service type "Existing image" pointing at `antonez/vaultech-api-server:latest`,
+  with the same environment variables as in `.env` (including `RUN_WORKER=true`). The
+  image is public, so Render needs no registry credential. The image name in Render must
+  match the workflow exactly, or the deploy hook returns 400.
+
+The image is public, so it must never contain secrets. Settings come only from Render's
+environment variables.
+
 ## Tests
 
 The tests run offline, with S3 and MongoDB mocked:
